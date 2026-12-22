@@ -849,16 +849,40 @@ static void flat_blend_modulate2x_triangle(GLcontext* ctx, const SWvertex* v0, c
  * x == width or y == height, one pixel outside the buffer.  swrast draws such
  * a line in full and discards the stray pixel; s_linetemp.h's CLIP_HACK
  * instead moves the end point, which shifts the whole line slightly.  To stay
- * pixel-exact those few lines are handed back to swrast's own function.
+ * pixel-exact those few lines are handed back to swrast's own function, unless
+ * amesa_line_stays_inside() can tell that the stray pixel is never plotted.
  */
 #define AMESA_LINE_COMMON \
 	AMesaContext* a_ctx = (AMesaContext*) ctx->DriverCtx;
 
+/*
+ * For a line with an end point outside the buffer: are the pixels it plots all
+ * inside?  s_linetemp.h plots every pixel but the last, so a line that ends on
+ * x == width or y == height is safe as long as it only gets there with its very
+ * last step.  That is so along the axis it steps on every pixel, but not along
+ * the other one, where a steep line can round to x == width many pixels early.
+ */
+static __attribute__((noinline)) GLboolean amesa_line_stays_inside(const AMesaContext* a_ctx, GLint x0, GLint y0, GLint x1, GLint y1) {
+	const GLint width = a_ctx->width, height = a_ctx->height;
+
+	// The pixel it starts on is always plotted.
+	if ((GLuint) x0 >= (GLuint) width || (GLuint) y0 >= (GLuint) height) {
+		return GL_FALSE;
+	}
+
+	if (x1 == width) {
+		return (GLuint) y1 < (GLuint) height && (x1 - x0) > abs(y1 - y0);
+	}
+
+	return y1 == height && (GLuint) x1 < (GLuint) width && (y1 - y0) >= abs(x1 - x0);
+}
+
 // Runs as s_linetemp.h's SETUP_CODE, i.e. once the template has the integer
 // end points x0,y0,x1,y1 and before it touches the buffer.
 #define AMESA_LINE_EDGE_CHECK \
-	if ((GLuint) x0 >= a_ctx->width || (GLuint) x1 >= a_ctx->width \
-			|| (GLuint) y0 >= a_ctx->height || (GLuint) y1 >= a_ctx->height) { \
+	if (__builtin_expect((GLuint) x0 >= a_ctx->width || (GLuint) x1 >= a_ctx->width \
+			|| (GLuint) y0 >= a_ctx->height || (GLuint) y1 >= a_ctx->height, 0) \
+			&& !amesa_line_stays_inside(a_ctx, x0, y0, x1, y1)) { \
 		((swrast_line_func) a_ctx->swrast_line)(ctx, vert0, vert1); \
 		return; \
 	}

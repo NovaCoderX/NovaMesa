@@ -227,7 +227,8 @@ lines + points" and "3D wireframe, depth tested".
    Do not use `CLIP_HACK`: it moves the end point of a line clipped at the
    right/top edge and so shifts the whole line. Instead any line with an end
    point on `x == width` or `y == height` is passed to swrast's own function,
-   saved in `a_ctx->swrast_line` when the line function is chosen.
+   saved in `a_ctx->swrast_line` when the line function is chosen (since the
+   seventh round, only if it would plot outside the buffer).
 2. **Direct size-1 points** (`amesa_choose_point`), bounds-checked for the
    same edge case.
 3. `amesa_direct_mode()` is the shared "is the state simple enough" test for
@@ -478,6 +479,29 @@ quarter of the frame, about 58 instructions a pixel with spills plus about
 what needs confirming: FitzQuake `timedemo demo1` on the PiStorm before and
 after this round. If the model holds, the lightmap loop in assembler is the
 next big step.
+
+## Seventh round: lines that end on the right or top edge (done)
+
+Found with G-WARS' play field grid: the third round's direct lines handed
+every line with an end point on `x == width` or `y == height` to swrast, all
+of it, so a line across the screen that is clipped at the right cost some
+0.03 ms more (modelled). `s_linetemp.h` never plots a line's last pixel, so
+such a line is now drawn directly when it only gets outside with its last
+step (`amesa_line_stays_inside`).
+
+Gotcha: "only the end point is outside" is not enough. A steep line that ends
+on `x == width` rounds to that column many pixels before its end, and writes
+outside the buffer. The line has to run mainly along the axis it leaves by.
+Lines that start outside still go to swrast; swapping their ends would change
+which pixels they plot.
+
+`test/hostbench/lines.c` is the test: random lines in a small window, drawn
+directly and by swrast, compared pixel by pixel in colour and depth. Build it
+with `CFLAGS="-g -fsanitize=address" TAG=asan` too. 3 million lines the same,
+`bench` and `geom` byte-identical, natively and as m68k code. In the model:
+plain 2D lines -1.9%, depth-tested wireframe level, G-WARS -1% in play and -4%
+with an empty play field. The edge test needs its `__builtin_expect`: without
+it gcc's layout made the ordinary lines dispatch more (+1%).
 
 ## Ideas not done yet
 
