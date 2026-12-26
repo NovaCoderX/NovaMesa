@@ -37,6 +37,7 @@
 #define S_CONTEXT_H
 
 #include "mtypes.h"
+#include "nova_fixed.h"   /* NOVA */
 #include "swrast.h"
 
 /*

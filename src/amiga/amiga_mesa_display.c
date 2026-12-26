@@ -722,7 +722,7 @@ static void flat_triangle(GLcontext* ctx, const SWvertex* v0, const SWvertex* v1
  * itself, so they cannot disagree with it, and they are kept until the
  * colour or mode changes (the two triangles of a quad share them).
  */
-#define AMESA_BLEND_LUT_MIN_AREA 8192.0F	/* twice the area in pixels: about 4000 pixels */
+#define AMESA_BLEND_LUT_MIN_AREA 8192	/* twice the area in pixels: about 4000 pixels */
 
 static GLuint amesa_blend_lut[4][256];		/* A, R, G, B, each already in its place in the pixel */
 static GLint amesa_blend_lut_mode = AMESA_BLEND_NONE;
@@ -765,10 +765,11 @@ static void amesa_build_blend_lut(GLint mode, const GLubyte* src) {
 	amesa_blend_lut_src = key;
 }
 
-/* oneOverArea comes from s_tritemp.h; its sign is the winding. */
+/* iArea comes from s_tritemp.h, in 1/256 pixels; its sign is the winding. */
 #define AMESA_FLAT_BLEND_SETUP(MODE) \
-	const GLboolean useLut = (GLboolean) (oneOverArea > -1.0F / AMESA_BLEND_LUT_MIN_AREA \
-			&& oneOverArea < 1.0F / AMESA_BLEND_LUT_MIN_AREA); \
+	const GLboolean useLut = (GLboolean) (areaExtra > 0 \
+			|| iArea > AMESA_BLEND_LUT_MIN_AREA * 256 \
+			|| iArea < -AMESA_BLEND_LUT_MIN_AREA * 256); \
 	if (useLut) \
 		amesa_build_blend_lut(MODE, src);
 
@@ -1045,11 +1046,10 @@ static void amesa_choose_line(GLcontext* ctx) {
  */
 static void size1_point(GLcontext* ctx, const SWvertex* vert) {
 	AMesaContext* a_ctx = (AMesaContext*) ctx->DriverCtx;
-	const GLfloat tmp = vert->win[0] + vert->win[1];
-
-	if (!IS_INF_OR_NAN(tmp)) {
-		const GLint x = (GLint) vert->win[0];
-		const GLint y = (GLint) vert->win[1];
+	// NOVA: finite, and NOVA_PIXEL() for 2D drawing at whole coordinates.
+	if ((NOVA_NOT_FINITE(vert->win[0]) | NOVA_NOT_FINITE(vert->win[1])) >= 0) {
+		const GLint x = NOVA_PIXEL(vert->win[0]);
+		const GLint y = NOVA_PIXEL(vert->win[1]);
 
 		if ((GLuint) x < a_ctx->width && (GLuint) y < a_ctx->height) {
 			a_ctx->row[y][x] = TC_ARGB32(vert->color[RCOMP], vert->color[GCOMP], vert->color[BCOMP], vert->color[ACOMP]);
@@ -1059,11 +1059,10 @@ static void size1_point(GLcontext* ctx, const SWvertex* vert) {
 
 static void size1_z_point(GLcontext* ctx, const SWvertex* vert) {
 	AMesaContext* a_ctx = (AMesaContext*) ctx->DriverCtx;
-	const GLfloat tmp = vert->win[0] + vert->win[1];
-
-	if (!IS_INF_OR_NAN(tmp)) {
-		const GLint x = (GLint) vert->win[0];
-		const GLint y = (GLint) vert->win[1];
+	// NOVA: finite, and NOVA_PIXEL() for 2D drawing at whole coordinates.
+	if ((NOVA_NOT_FINITE(vert->win[0]) | NOVA_NOT_FINITE(vert->win[1])) >= 0) {
+		const GLint x = NOVA_PIXEL(vert->win[0]);
+		const GLint y = NOVA_PIXEL(vert->win[1]);
 
 		if ((GLuint) x < a_ctx->width && (GLuint) y < a_ctx->height) {
 			DEFAULT_SOFTWARE_DEPTH_TYPE* zPtr = (DEFAULT_SOFTWARE_DEPTH_TYPE*) ctx->DrawBuffer->DepthBuffer + ctx->DrawBuffer->Width * y + x;

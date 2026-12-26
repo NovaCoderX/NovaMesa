@@ -234,8 +234,9 @@ do {						\
  * NOVA_SOFT_FLOAT is set in such a build.  Where the FPU is used its own
  * instructions are shorter, and only nova_floor_fixed() is used there.
  */
-#if (defined(__mc68000__) || defined(__m68k__)) && !defined(__HAVE_68881__)
-#define NOVA_SOFT_FLOAT 1
+#if (defined(__mc68000__) || defined(__m68k__)) && !defined(__HAVE_68881__) \
+    && !defined(NOVA_SOFT_FLOAT)
+#define NOVA_SOFT_FLOAT 1       /* or -DNOVA_SOFT_FLOAT, to test elsewhere */
 #endif
 
 #ifdef __GNUC__
@@ -285,6 +286,25 @@ static INLINE int nova_floor_fixed(float f, int scale)
    /* -r, or for a negative f with a fraction -r - 1 */
    m = (0u - (m - (r << sh))) >> 31;
    return ((int) (r + (m & (unsigned int) s)) ^ s) - s;
+}
+
+/* round(f * 255), clamped to 0..255, as UNCLAMPED_FLOAT_TO_UBYTE() below */
+static INLINE GLubyte nova_float_to_ubyte(GLfloat f)
+{
+   fi_type u;
+   GLint sh;
+   u.f = f;
+   if (NOVA_RARELY((GLuint) u.i >= 0x3f7f0000))
+      return (u.i < 0) ? (GLubyte) 0 : (GLubyte) 255;
+   sh = 142 - (u.i >> 23);                      /* 16 and up */
+   if (NOVA_RARELY(sh > 31))
+      return 0;
+   {
+      /* 24 bits of f * 255; a half goes to the even neighbour, as it did */
+      const GLuint p = ((((GLuint) u.i & 0x007fffff) | 0x00800000) * 255
+                        + 0x80) >> 8;
+      return (GLubyte) ((p + (1u << (sh - 1)) - 1 + ((p >> sh) & 1)) >> sh);
+   }
 }
 
 /* f * 2^scale, for results that stay normal numbers */
@@ -504,7 +524,14 @@ static INLINE int iceil(float f)
 #define IEEE_0996 0x3f7f0000	/* 0.996 or something??? used in macro
                                    below only */
 
-#if defined(USE_IEEE) && !defined(DEBUG)
+#if defined(NOVA_SOFT_FLOAT)
+
+#define UNCLAMPED_FLOAT_TO_UBYTE(ub, f)  ub = nova_float_to_ubyte(f)   /* NOVA */
+#define CLAMPED_FLOAT_TO_UBYTE(ub, f)    ub = nova_float_to_ubyte(f)
+#define COPY_FLOAT( dst, src )  \
+	((fi_type *) &(dst))->i = ((fi_type *) &(src))->i
+
+#elif defined(USE_IEEE) && !defined(DEBUG)
 
 /*
  * This function/macro is sensitive to precision.  Test carefully
