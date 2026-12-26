@@ -576,6 +576,14 @@ struct swrast_device_driver {
                                 CONST GLchan rgba[][4],
                                 GLfixed z, GLfixed zStep );
 
+   GLuint **ARGB32Rows;
+   /* NOVA, optional: one pointer per row (y = 0 at the bottom) into the back
+    * buffer, if that is a plain array of 0xAARRGGBB words.  A triangle
+    * function may then store pixels itself, but only when _RasterMask has
+    * nothing beyond DEPTH_BIT and TEXTURE_BIT and the back buffer is what is
+    * drawn to.  NULL if there is no such buffer.
+    */
+
 
 
    /***

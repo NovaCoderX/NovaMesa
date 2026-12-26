@@ -101,6 +101,39 @@ typedef void (*swrast_tri_func)( GLcontext *ctx, const SWvertex *,
 			        _NEW_DEPTH)
 
 
+/*
+ * NOVA: the two texture units as the dualtex paths of s_triangle.c want them.
+ * Worked out by _swrast_choose_triangle() when it picks one, that is, once per
+ * state change and not per triangle.
+ */
+struct dualtex_unit
+{
+   const struct gl_texture_object *obj;
+   GLint comps;              /* bytes per texel: 3 (RGB) or 4 (RGBA) */
+   GLint linear;             /* bilinear filtering, else nearest */
+   GLint maxLevel;           /* highest usable mip level relative to BaseLevel;
+                              * zero when not mipmapping */
+   GLfloat width, height;    /* size of the base level, in texels */
+   GLfloat invWidth, invHeight;   /* exact, the sizes are powers of two */
+};
+
+struct dualtex_info
+{
+   struct dualtex_unit unit[2];
+   GLint rgbShift;           /* unit 1 GL_RGB_SCALE as a shift: 0, 1 or 2 */
+   /* NOVA: second mode, unit 1 is GL_DECAL with an RGBA texture */
+   GLboolean decal;
+   GLint mod0Shift;          /* decal mode: unit 0 modulates the vertex colour,
+                              * times 1, 2 or 4 (shift 0, 1, 2); -1 if unit 0
+                              * is GL_REPLACE */
+   GLboolean zReject;        /* can spans be pre-tested against the Z buffer? */
+   GLboolean zDirect;        /* see span_direct_ok() */
+   /* NOVA: for dualtex_world_triangle() */
+   GLboolean world;          /* is the state one it can draw? */
+   GLboolean grey1;          /* unit 1's texels all have r == g == b */
+};
+
+
 /**
  * \struct SWcontext
  * \brief SWContext?
@@ -194,6 +227,8 @@ typedef struct
     * Needed for GL_ARB_texture_env_crossbar implementation.
     */
    GLchan *TexelBuffer;
+
+   struct dualtex_info DualTex;   /* NOVA: valid while Triangle is dualtex */
 
 } SWcontext;
 

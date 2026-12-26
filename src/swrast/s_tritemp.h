@@ -43,6 +43,10 @@
  *    INTERP_TEX      - if defined, interpolate set 0 float STRQ texcoords
  *                         NOTE:  OpenGL STRQ = Mesa STUV (R was taken for red)
  *    INTERP_MULTITEX - if defined, interpolate N units of STRQ texcoords
+ *    INTERP_DUALTEX  - NOVA: if defined, interpolate the five values that
+ *                      DUALTEX_VERTEX(array, vertex) works out for a vertex
+ *                      (see dualtex_world_triangle()).  Only with INTERP_Z
+ *                      and none of the others; no PIXEL_ADDRESS either.
  *    INTERP_FLOAT_RGBA - if defined, interpolate RGBA with floating point
  *    INTERP_FLOAT_SPEC - if defined, interpolate specular with floating point
  *
@@ -339,6 +343,10 @@
       GLfloat dudx, dudy;
       GLfloat dvdx, dvdy;
 #endif
+#ifdef INTERP_DUALTEX
+      GLfloat dtdx[5], dtdy[5];         /* s0, t0, s1, t1, q */
+      GLfloat dtMin[5], dtMid[5];
+#endif
 #ifdef INTERP_MULTITEX
       GLfloat dsdx[MAX_TEXTURE_UNITS], dsdy[MAX_TEXTURE_UNITS];
       GLfloat dtdx[MAX_TEXTURE_UNITS], dtdy[MAX_TEXTURE_UNITS];
@@ -617,6 +625,24 @@
          span.texStepY[0][3] = dvdy;
       }
 #endif
+#ifdef INTERP_DUALTEX
+      span.interpMask |= SPAN_TEXTURE;
+      {
+         GLfloat dtMax[5];
+         DUALTEX_VERTEX(dtMax, vMax)
+         DUALTEX_VERTEX(dtMin, vMin)
+         DUALTEX_VERTEX(dtMid, vMid)
+#define DT_GRAD(I)							\
+         {								\
+            const GLfloat eMaj_d = dtMax[I] - dtMin[I];		\
+            const GLfloat eBot_d = dtMid[I] - dtMin[I];		\
+            dtdx[I] = oneOverArea * (eMaj_d * eBot.dy - eMaj.dy * eBot_d);\
+            dtdy[I] = oneOverArea * (eMaj.dx * eBot_d - eMaj_d * eBot.dx);\
+         }
+         DT_GRAD(0) DT_GRAD(1) DT_GRAD(2) DT_GRAD(3) DT_GRAD(4)
+#undef DT_GRAD
+      }
+#endif
 #ifdef INTERP_MULTITEX
       span.interpMask |= SPAN_TEXTURE;
       {
@@ -778,6 +804,10 @@
          GLfloat tLeft=0, dtOuter=0, dtInner;
          GLfloat uLeft=0, duOuter=0, duInner;
          GLfloat vLeft=0, dvOuter=0, dvInner;
+#endif
+#ifdef INTERP_DUALTEX
+         GLfloat dtLeft[5];
+         GLfloat dtSteps[2][5];   /* from line to line: outer, inner */
 #endif
 #ifdef INTERP_MULTITEX
          GLfloat sLeft[MAX_TEXTURE_UNITS];
@@ -1040,6 +1070,17 @@
                   dvOuter = dvdy + dxOuter * span.texStepX[0][3];
                }
 #endif
+#ifdef INTERP_DUALTEX
+               {
+                  const GLfloat *dtLow = (vLower == vMin) ? dtMin : dtMid;
+#define DT_LEFT(I)							\
+                  dtLeft[I] = dtLow[I] + (dtdx[I] * adjx + dtdy[I] * adjy)\
+                                         * (1.0F/FIXED_SCALE);		\
+                  dtSteps[0][I] = dtdy[I] + dxOuter * dtdx[I];
+                  DT_LEFT(0) DT_LEFT(1) DT_LEFT(2) DT_LEFT(3) DT_LEFT(4)
+#undef DT_LEFT
+               }
+#endif
 #ifdef INTERP_MULTITEX
                {
                   GLuint u;
@@ -1119,6 +1160,13 @@
             dtInner = dtOuter + span.texStepX[0][1];
             duInner = duOuter + span.texStepX[0][2];
             dvInner = dvOuter + span.texStepX[0][3];
+#endif
+#ifdef INTERP_DUALTEX
+            dtSteps[1][0] = dtSteps[0][0] + dtdx[0];
+            dtSteps[1][1] = dtSteps[0][1] + dtdx[1];
+            dtSteps[1][2] = dtSteps[0][2] + dtdx[2];
+            dtSteps[1][3] = dtSteps[0][3] + dtdx[3];
+            dtSteps[1][4] = dtSteps[0][4] + dtdx[4];
 #endif
 #ifdef INTERP_MULTITEX
             {
@@ -1276,6 +1324,22 @@
 
 
                fError += fdError;
+#ifdef INTERP_DUALTEX
+               {
+                  /* NOVA: outer or inner changes from line to line, which no
+                   * branch prediction gets right, so it is looked up
+                   */
+                  const GLint in = (GLuint) fError >> 31;
+                  const GLfloat *dtStep = dtSteps[in];
+                  fError -= FIXED_ONE & (in - 1);
+                  fz += fdzOuter + (span.zStep & -in);
+                  dtLeft[0] += dtStep[0];
+                  dtLeft[1] += dtStep[1];
+                  dtLeft[2] += dtStep[2];
+                  dtLeft[3] += dtStep[3];
+                  dtLeft[4] += dtStep[4];
+               }
+#else
                if (fError >= 0) {
                   fError -= FIXED_ONE;
 #ifdef PIXEL_ADDRESS
@@ -1383,6 +1447,7 @@
                   }
 #endif
                }
+#endif
             } /*while lines>0*/
 
          } /* for subTriangle */
@@ -1411,6 +1476,7 @@
 #undef INTERP_INT_TEX
 #undef INTERP_TEX
 #undef INTERP_MULTITEX
+#undef INTERP_DUALTEX
 #undef INTERP_FLOAT_RGBA
 #undef INTERP_FLOAT_SPEC
 
