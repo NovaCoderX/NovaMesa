@@ -148,6 +148,11 @@
    const SWvertex *vMin, *vMid, *vMax;  /* Y(vMin)<=Y(vMid)<=Y(vMax) */
    float bf = SWRAST_CONTEXT(ctx)->_backface_sign;
    const GLint snapMask = ~((FIXED_ONE / (1 << SUB_PIXEL_BITS)) - 1); /* for x/y coord snapping */
+   /* NOVA: to the nearest 1/16 pixel.  Cutting to it, as this used to, moves
+    * everything 1/32 pixel left and down on average.  Measured against exact
+    * positions, a third of the wrong texels in Quake came from that.
+    */
+   const GLint snapHalf = (FIXED_ONE / (1 << SUB_PIXEL_BITS)) >> 1;
    GLfixed vMin_fx, vMin_fy, vMid_fx, vMid_fy, vMax_fx, vMax_fy;
 
    struct sw_span span;
@@ -187,9 +192,9 @@
     * And find the order of the 3 vertices along the Y axis.
     */
    {
-      const GLfixed fy0 = (FloatToFixed(v0->win[1]) - FIXED_HALF) & snapMask;
-      const GLfixed fy1 = (FloatToFixed(v1->win[1]) - FIXED_HALF) & snapMask;
-      const GLfixed fy2 = (FloatToFixed(v2->win[1]) - FIXED_HALF) & snapMask;
+      const GLfixed fy0 = (FloatToFixed(v0->win[1]) - FIXED_HALF + snapHalf) & snapMask;
+      const GLfixed fy1 = (FloatToFixed(v1->win[1]) - FIXED_HALF + snapHalf) & snapMask;
+      const GLfixed fy2 = (FloatToFixed(v2->win[1]) - FIXED_HALF + snapHalf) & snapMask;
 
       if (fy0 <= fy1) {
          if (fy1 <= fy2) {
@@ -230,9 +235,9 @@
       }
 
       /* fixed point X coords */
-      vMin_fx = (FloatToFixed(vMin->win[0]) + FIXED_HALF) & snapMask;
-      vMid_fx = (FloatToFixed(vMid->win[0]) + FIXED_HALF) & snapMask;
-      vMax_fx = (FloatToFixed(vMax->win[0]) + FIXED_HALF) & snapMask;
+      vMin_fx = (FloatToFixed(vMin->win[0]) + FIXED_HALF + snapHalf) & snapMask;
+      vMid_fx = (FloatToFixed(vMid->win[0]) + FIXED_HALF + snapHalf) & snapMask;
+      vMax_fx = (FloatToFixed(vMax->win[0]) + FIXED_HALF + snapHalf) & snapMask;
    }
 
    /* vertex/edge relationship */

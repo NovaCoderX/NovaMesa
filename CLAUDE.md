@@ -664,12 +664,38 @@ Modelled as software float, all rounds since the eighth:
 
 (The last with two small changes in FitzQuake's `r_alias.c`.)
 
-**Quality.** Not byte-identical to the floats, but closer to exact: against
-doubles, the worst texture position in `bench` was off by 14.5/2048 texel and
-is now by 5.7, the mean by 1.07 and now 0.41. Over whole demos 0.2% of
-FitzQuake's pixels differ, 0.03% by more than 8 levels, and there are no gaps
-between triangles. `test/hostbench/cmpdir.py` compares two sets of images that
-way; look at its "holes", and at the background colour showing through.
+**Quality.** Not byte-identical to the floats. The arithmetic is closer to
+exact (against doubles, the worst texture position in `bench` was off by
+14.5/2048 texel and is now by 5.7), but that does not show: what misplaces
+texels is the vertices' rounding to 1/16 pixel and the 16-pixel runs, which
+both versions share. So vertices are now rounded to the nearest 1/16 instead of
+cut to it (`snapHalf`, `s_tritemp.h`), at no cost. Against a reference that
+works out every texel in doubles from unrounded vertices, every 11th frame of
+three demos, 3D view:
+
+| off by more than 8 levels | demo1 | demo2 | demo3 | odd pixels, all three |
+|---|---|---|---|---|
+| original library | 1.41% | 1.04% | 2.08% | 359 |
+| this round, vertices cut | 1.42% | 1.04% | 2.09% | 383 |
+| this round, vertices to nearest | **0.87%** | **0.71%** | **1.51%** | **222** |
+
+(An odd pixel is unlike anything within two pixels of it in the reference.)
+Pixels nothing is drawn to, found by comparing runs with `gl_clear` 0 and 1:
+17 before, 15 now.
+
+**Judge a change to the texturing against exact positions, not against the
+previous build.** A row of wrong pixels in demo3 looked like a fault of the new
+code because the old one happened to get that row right; in other places it was
+the other way round. The reference is a copy of the library with
+`SUB_PIXEL_BITS` 11 and, in the two-unit span function, `s` and `t` of each
+pixel from the plane through the triangle's `win` and `texcoord`.
+
+Tried and dropped: keeping a triangle's texture coordinates 1/128 texel inside
+of their own range, so that a pixel centre exactly on the edge of a surface
+cannot wrap round to the texture's opposite border. It does that (a test of
+such quads went from 1 wrong pixel in 100 to 1 in 100,000, the original library
+being as bad as this one), but in the demos it changed nothing for the better
+and took 0.3 to 0.6 ms.
 
 **Checked**: `fixtest.c` (the arithmetic against doubles); `btest.sh`, now over
 1152 combinations, with the address and overflow sanitizers; `lines`; `bench`
