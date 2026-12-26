@@ -1,4 +1,9 @@
 // Native harness: reproduces FitzQuake's world-pass GL state against NovaMesa swrast.
+//
+// Environment: GREY=1 a grey lightmap, GREY=2 the same with a coloured block
+// put into it afterwards; LMSCALE=n lightmap texels n times smaller on the
+// surfaces (8 and up: too small to be stepped); LESS=1 depth func GL_LESS.
+// The images of two builds must match for every combination, see btest.sh.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,6 +53,8 @@ static void make_textures(int minf, int magf)
 			unsigned char *p = img + (y*64+x)*4;
 			int c = ((x>>3) ^ (y>>3)) & 1;
 			p[0] = c ? 200 : 90 + t*20; p[1] = 120 + ((x*y+t*37)&63); p[2] = c ? 60 : 160; p[3] = 255;
+			// with GREY, every value of a channel turns up, odd ones and black and white too
+			if (getenv("GREY")) { p[0] = x*37 + y*11 + t; p[1] = x*5 + y*59; p[2] = (x*y*7) ^ (t*85); }
 		}
 		glBindTexture(GL_TEXTURE_2D, tex_world[t]);
 		glTexImage2D(GL_TEXTURE_2D, 0, 3, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
@@ -58,8 +65,15 @@ static void make_textures(int minf, int magf)
 		glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, minf);
 	}
 	for (i = 0; i < 128*128; i++) { lm[i*3] = 60 + (i*7)%120; lm[i*3+1] = 60 + (i*5)%120; lm[i*3+2] = 60 + (i*3)%120; }
+	// GREY=1: a grey lightmap over the whole range of light, as Quake's are without .lit files
+	if (getenv("GREY")) for (i = 0; i < 128*128; i++) lm[i*3] = lm[i*3+1] = lm[i*3+2] = (i*7 + (i>>7)*31) & 255;
 	glBindTexture(GL_TEXTURE_2D, tex_lm);
 	glTexImage2D(GL_TEXTURE_2D, 0, 3, 128, 128, 0, GL_RGB, GL_UNSIGNED_BYTE, lm);
+	// GREY=2: ... with one block of it coloured afterwards
+	if (getenv("GREY") && atoi(getenv("GREY")) == 2) {
+		for (i = 0; i < 32*32; i++) { lm[i*3] = 255; lm[i*3+1] = (i*5)&255; lm[i*3+2] = 40; }
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 48, 48, 32, 32, GL_RGB, GL_UNSIGNED_BYTE, lm);
+	}
 	glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 }
@@ -68,6 +82,7 @@ static void make_textures(int minf, int magf)
 typedef struct { float v[4][7]; int tex; } bquad_t;   // x y z s t ls lt  (FitzQuake VERTEXSIZE layout)
 static bquad_t quads[4096]; static int nquads;
 
+static float lmscale = 1.0f;
 static void addquad(float (*p)[3], int tex)
 {
 	bquad_t *q = &quads[nquads++]; int i;
@@ -80,7 +95,7 @@ static void addquad(float (*p)[3], int tex)
 	for (i = 0; i < 4; i++) {
 		q->v[i][0] = p[i][0]; q->v[i][1] = p[i][1]; q->v[i][2] = p[i][2];
 		q->v[i][3] = p[i][a] / 64.0f; q->v[i][4] = p[i][b] / 64.0f;
-		q->v[i][5] = (p[i][a] + 4096.0f) / 2048.0f / 4.0f + 0.01f; q->v[i][6] = (p[i][b] + 4096.0f) / 2048.0f / 4.0f + 0.01f;
+		q->v[i][5] = ((p[i][a] + 4096.0f) / 2048.0f / 4.0f + 0.01f) * lmscale; q->v[i][6] = ((p[i][b] + 4096.0f) / 2048.0f / 4.0f + 0.01f) * lmscale;
 	}
 	q->tex = tex;
 }
@@ -216,7 +231,8 @@ int main(int argc, char **argv)
 	glPolygonMode(GL_FRONT_AND_BACK, GL_FILL); glShadeModel(GL_FLAT);
 	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 	glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
-	glDepthRange(0,1); glDepthFunc(GL_LEQUAL);
+	glDepthRange(0,1); glDepthFunc(getenv("LESS") ? GL_LESS : GL_LEQUAL);
+	if (getenv("LMSCALE")) lmscale = atof(getenv("LMSCALE"));
 	glGenTextures(4, tex_world); glGenTextures(1, &tex_lm);
 	build_scene();
 	printf("%dx%d, %d quads, %d frames per config\n", W, H, nquads, frames);

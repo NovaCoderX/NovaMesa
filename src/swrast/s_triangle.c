@@ -937,8 +937,10 @@ static void affine_textured_triangle( GLcontext *ctx,
 
 #ifdef __GNUC__
 #define NOVA_UNLIKELY(x)  __builtin_expect(!!(x), 0)   /* see DUALTEX_LERP */
+#define NOVA_LIKELY(x)    __builtin_expect(!!(x), 1)
 #else
 #define NOVA_UNLIKELY(x)  (x)
+#define NOVA_LIKELY(x)    (x)
 #endif
 
 static INLINE GLuint
@@ -1343,28 +1345,7 @@ static void persp_textured_triangle( GLcontext *ctx,
  * _mesa_write_rgba_span(), so those all keep working.
  */
 
-struct dualtex_unit
-{
-   const struct gl_texture_object *obj;
-   GLint comps;              /* bytes per texel: 3 (RGB) or 4 (RGBA) */
-   GLint linear;             /* bilinear filtering, else nearest */
-   GLint maxLevel;           /* highest usable mip level relative to BaseLevel;
-                              * zero when not mipmapping */
-   GLfloat width, height;    /* size of the base level, in texels */
-};
-
-struct dualtex_info
-{
-   struct dualtex_unit unit[2];
-   GLint rgbShift;           /* unit 1 GL_RGB_SCALE as a shift: 0, 1 or 2 */
-   /* NOVA: second mode, unit 1 is GL_DECAL with an RGBA texture */
-   GLboolean decal;
-   GLint mod0Shift;          /* decal mode: unit 0 modulates the vertex colour,
-                              * times 1, 2 or 4 (shift 0, 1, 2); -1 if unit 0
-                              * is GL_REPLACE */
-   GLboolean zReject;        /* can spans be pre-tested against the Z buffer? */
-   GLboolean zDirect;        /* see span_direct_ok() */
-};
+/* struct dualtex_unit and struct dualtex_info are in s_context.h */
 
 
 /*
@@ -1499,10 +1480,15 @@ dualtex_usable( const GLcontext *ctx )
 }
 
 
+static GLboolean dualtex_world_ok( const GLcontext *ctx );   /* below */
+
 /*
- * Per-triangle setup.  Returns GL_FALSE if there is nothing to draw with.
+ * Describe the state to the span functions, given that dualtex_usable().
+ * NOVA: called when the triangle function is chosen.  It used to be called for
+ * each triangle; everything read here makes swrast choose again when it
+ * changes (_SWRAST_NEW_TRIANGLE), glTexSubImage2D included.
  */
-static GLboolean
+static void
 dualtex_setup( const GLcontext *ctx, struct dualtex_info *info )
 {
    const struct gl_texture_unit *unit1 = &ctx->Texture.Unit[1];
@@ -1512,8 +1498,6 @@ dualtex_setup( const GLcontext *ctx, struct dualtex_info *info )
       const struct gl_texture_object *obj = ctx->Texture.Unit[u]._Current;
       const struct gl_texture_image *img = obj->Image[obj->BaseLevel];
       struct dualtex_unit *du = &info->unit[u];
-      if (!img->Data)
-         return GL_FALSE;       /* this shouldn't happen */
       du->obj = obj;
       du->comps = (img->TexFormat->MesaFormat == MESA_FORMAT_RGBA) ? 4 : 3;
       du->linear = (obj->MagFilter == GL_LINEAR);
@@ -1521,6 +1505,8 @@ dualtex_setup( const GLcontext *ctx, struct dualtex_info *info )
                    ? 0 : (obj->_MaxLevel - obj->BaseLevel);
       du->width = (GLfloat) img->Width;
       du->height = (GLfloat) img->Height;
+      du->sRepeat = -(GLfixed) (img->Width << FIXED_SHIFT);
+      du->tRepeat = -(GLfixed) (img->Height << FIXED_SHIFT);
    }
 
    info->rgbShift = (unit1->EnvMode == GL_COMBINE_EXT)
@@ -1538,7 +1524,8 @@ dualtex_setup( const GLcontext *ctx, struct dualtex_info *info )
 
    info->zReject = span_zreject_ok(ctx);
    info->zDirect = span_direct_ok(ctx);
-   return GL_TRUE;
+   info->grey1 = info->unit[1].obj->Image[info->unit[1].obj->BaseLevel]->NovaGrey;
+   info->world = dualtex_world_ok(ctx);
 }
 
 
@@ -1994,6 +1981,502 @@ dualtex_span( GLcontext *ctx, struct sw_span *span,
    write_textured_span(ctx, span, info->zDirect);  /* NOVA */
 }
 
+
+/*
+ * NOVA: texture times lightmap in its plainest form, which is how Quake-like
+ * engines draw the world: unit 0 a nearest-filtered RGB texture, unit 1 a
+ * bilinear RGB lightmap without mipmaps, depth tested and written, nothing
+ * else enabled, one colour, and the same q for both units.
+ *
+ * The pixels are exactly those of dualtex_span().  What this saves is mostly
+ * what goes on around the texels, which on Quake's short spans (about 18
+ * pixels) cost more than the texels did:
+ *
+ *  - one perspective divide for both units, no loops over texture units, and
+ *    the scan conversion steps five values (INTERP_DUALTEX in s_tritemp.h);
+ *  - the depth test, texturing and store are one loop, straight into the
+ *    ARGB32 back buffer (Driver.ARGB32Rows);
+ *  - a grey lightmap (NovaGrey, see texstore.c) is filtered and applied as
+ *    one channel, with red and blue multiplied together in one word;
+ *  - decisions that go either way from span to span are worked out with
+ *    masks, because Emu68 guesses such branches wrong (see DUALTEX_LERP).
+ */
+
+/* s0, t0, s1, t1 in texels of the base level, and q; all times 1/w */
+#define DUALTEX_VERTEX(D, V)						\
+   {									\
+      const GLfloat invW = (V)->win[3];					\
+      D[0] = (V)->texcoord[0][0] * info->unit[0].width * invW;		\
+      D[1] = (V)->texcoord[0][1] * info->unit[0].height * invW;		\
+      D[2] = (V)->texcoord[1][0] * info->unit[1].width * invW;		\
+      D[3] = (V)->texcoord[1][1] * info->unit[1].height * invW;		\
+      D[4] = (V)->texcoord[0][3] * invW;				\
+   }
+
+/* An RGB texel as 0x00RRGGBB.  The word read takes in one byte after the
+ * texel, texstore.c allocates for that.
+ */
+#if defined(__mc68000__) || defined(__m68k__)
+#define DUALTEX_RGB24(P)  (*(const GLuint *) (P) >> 8)
+#else
+#define DUALTEX_RGB24(P)  \
+   (((GLuint) (P)[0] << 16) | ((GLuint) (P)[1] << 8) | (GLuint) (P)[2])
+#endif
+
+/*
+ * *DST = texel W times light LUM (1..256) >> SHIFT (8 or 7), clamped to 255.
+ * With SHIFT 7 a channel can carry into the bit above it, which then fills
+ * the channel.  With SHIFT 8 none can, and that bit is not a carry but a
+ * fraction bit of the next channel.
+ */
+#define DUALTEX_LIGHT_GREY(DST, W, LUM, SHIFT)				\
+   {									\
+      GLuint rb_ = (((W) & 0x00ff00ff) * (LUM)) >> (SHIFT);		\
+      GLuint g_ = (((W) & 0x0000ff00) * (LUM)) >> (SHIFT);		\
+      if ((SHIFT) == 7) {						\
+         const GLuint crb_ = rb_ & 0x01000100, cg_ = g_ & 0x00010000;	\
+         rb_ |= crb_ - (crb_ >> 8);					\
+         g_ |= cg_ - (cg_ >> 8);					\
+      }									\
+      DST = alphaBits | (rb_ & 0x00ff00ff) | (g_ & 0x0000ff00);		\
+   }
+
+/* M = max(M, V), both non-negative */
+#define DUALTEX_IMAX(M, V)						\
+   { const GLint d_ = (M) - (V); (M) -= d_ & (d_ >> 31); }
+
+/* what the pixel loops need: destination, depth, then per unit the image and
+ * the coordinates with their steps
+ */
+#define DUALTEX_RUN_PARAMS						\
+   GLuint *dst, GLushort *zb, GLfixed z, const GLfixed dz, GLuint n,	\
+   const GLchan *data0, const GLint wlog0, const GLint wmask0,		\
+   const GLint hmask0, GLfixed s0, GLfixed t0,				\
+   const GLfixed ds0, const GLfixed dt0,				\
+   const GLchan *data1, const GLint wlog1, const GLint wmask1,		\
+   const GLint hmask1, GLfixed s1, GLfixed t1,				\
+   const GLfixed ds1, const GLfixed dt1, const GLuint alphaBits
+#define DUALTEX_RUN_ARGS						\
+   dst, zb, z, dz, n, data0, wlog0, wmask0, hmask0, s0, t0, ds0, dt0,	\
+   data1, wlog1, wmask1, hmask1, s1, t1, ds1, dt1, alphaBits
+
+/* (t row, s column) of unit 0, in bytes; the same texel as DUALTEX_NEAREST.
+ * wlog0 is at most FIXED_SHIFT, see dualtex_world_ok().
+ */
+#define DUALTEX_OFFSET0							\
+   (3 * (((t0 >> tshift0) & tmask0) + (FixedToInt(s0) & wmask0)))
+
+#define DUALTEX_ZPASS(ZV, ZB)						\
+   (less ? (ZV) < (GLuint) (ZB) : (ZV) <= (GLuint) (ZB))
+
+#ifdef __GNUC__
+#define NOVA_ALWAYS_INLINE  INLINE __attribute__((always_inline))
+#define NOVA_NOINLINE       __attribute__((noinline))
+#else
+#define NOVA_ALWAYS_INLINE  INLINE
+#define NOVA_NOINLINE
+#endif
+
+/*
+ * n > 0 pixels under a grey lightmap that is magnified enough to be stepped:
+ * DUALTEX_LOOP_LMCELL for one channel.  shift and less are constants where
+ * this is inlined.
+ */
+static NOVA_ALWAYS_INLINE void
+dualtex_grey_run( DUALTEX_RUN_PARAMS, const GLint shift, const GLboolean less )
+{
+   const GLint tshift0 = FIXED_SHIFT - wlog0;
+   const GLint tmask0 = hmask0 << wlog0;
+   GLint col = FixedToInt(s1), row = FixedToInt(t1);  /* lightmap texel */
+   GLint u = s1 & FIXED_FRAC_MASK, v = t1 & FIXED_FRAC_MASK;  /* and in it */
+
+   for (;;) {
+      GLint l, dl, ddl;
+      {
+         /* a new texel: its four corners and the steps, see
+          * DUALTEX_LMCELL_CHAN
+          */
+         const GLint col0 = col & wmask1, col1 = (col0 + 1) & wmask1;
+         const GLint row0 = (row & hmask1) << wlog1;
+         const GLint row1 = ((row + 1) & hmask1) << wlog1;
+         const GLint c00 = data1[3 * (row0 + col0)];
+         const GLint c10 = data1[3 * (row1 + col0)];
+         const GLint a = (GLint) data1[3 * (row0 + col1)] - c00;
+         const GLint b = c10 - c00;
+         const GLint c = (GLint) data1[3 * (row1 + col1)] - c10 - a;
+         const GLint cdd = (c * ds1 * dt1) >> (2 * FIXED_SHIFT - 16);
+         l = (c00 << 16) + 0x10000
+           + ((a * u + b * v) << (16 - FIXED_SHIFT))
+           + ((((c * u) >> 3) * v) >> (2 * FIXED_SHIFT - 16 - 3));
+         dl = ((a * ds1 + b * dt1) << (16 - FIXED_SHIFT))
+            + ((c * (u * dt1 + v * ds1)) >> (2 * FIXED_SHIFT - 16))
+            + cdd;
+         ddl = 2 * cdd;
+      }
+      do {
+         const GLuint zv = (GLuint) FixedToInt(z);
+         if (NOVA_LIKELY(DUALTEX_ZPASS(zv, *zb))) {
+            const GLuint w = DUALTEX_RGB24(data0 + DUALTEX_OFFSET0);
+            const GLuint lum = (GLuint) (l >> 16);
+            *zb = (GLushort) zv;
+            DUALTEX_LIGHT_GREY(*dst, w, lum, shift)
+         }
+         z += dz;
+         zb++;
+         dst++;
+         if (NOVA_UNLIKELY(--n == 0))
+            return;
+         s0 += ds0;  t0 += dt0;
+         l += dl;
+         dl += ddl;
+         u += ds1;  v += dt1;
+      } while (NOVA_LIKELY(((u | v) & ~FIXED_FRAC_MASK) == 0));
+      col += FixedToInt(u);
+      row += FixedToInt(v);
+      u &= FIXED_FRAC_MASK;
+      v &= FIXED_FRAC_MASK;
+   }
+}
+
+/* all but the commonest state (RGB scale 2 and GL_LEQUAL), out of line */
+static NOVA_NOINLINE void
+dualtex_grey_run_any( DUALTEX_RUN_PARAMS, GLint shift, GLboolean less )
+{
+   if (shift == 7) {
+      if (less)
+         dualtex_grey_run(DUALTEX_RUN_ARGS, 7, GL_TRUE);
+      else
+         dualtex_grey_run(DUALTEX_RUN_ARGS, 7, GL_FALSE);
+   }
+   else {
+      if (less)
+         dualtex_grey_run(DUALTEX_RUN_ARGS, 8, GL_TRUE);
+      else
+         dualtex_grey_run(DUALTEX_RUN_ARGS, 8, GL_FALSE);
+   }
+}
+
+/*
+ * n > 0 pixels under a grey lightmap that moves too fast to be stepped
+ * (surfaces far away or at a glancing angle): DUALTEX_LINEAR for one channel.
+ */
+static INLINE void
+dualtex_grey_run_minified( DUALTEX_RUN_PARAMS, GLint shift, GLboolean less )
+{
+   const GLint tshift0 = FIXED_SHIFT - wlog0;
+   const GLint tmask0 = hmask0 << wlog0;
+
+   do {
+      const GLuint zv = (GLuint) FixedToInt(z);
+      if (NOVA_LIKELY(DUALTEX_ZPASS(zv, *zb))) {
+         const GLuint w = DUALTEX_RGB24(data0 + DUALTEX_OFFSET0);
+         const GLint col0 = FixedToInt(s1) & wmask1;
+         const GLint col1 = (col0 + 1) & wmask1;
+         const GLint row0 = (FixedToInt(t1) & hmask1) << wlog1;
+         const GLint row1 = ((FixedToInt(t1) + 1) & hmask1) << wlog1;
+         const GLint fs = (s1 & FIXED_FRAC_MASK) >> (FIXED_SHIFT - 8);
+         const GLint ft = (t1 & FIXED_FRAC_MASK) >> (FIXED_SHIFT - 8);
+         const GLint top = DUALTEX_LERP(data1[3 * (row0 + col0)],
+                                        data1[3 * (row0 + col1)], fs);
+         const GLint bot = DUALTEX_LERP(data1[3 * (row1 + col0)],
+                                        data1[3 * (row1 + col1)], fs);
+         const GLuint lum = (GLuint) (GLchan) DUALTEX_LERP(top, bot, ft) + 1;
+         *zb = (GLushort) zv;
+         DUALTEX_LIGHT_GREY(*dst, w, lum, shift)
+      }
+      z += dz;
+      zb++;
+      dst++;
+      s0 += ds0;  t0 += dt0;
+      s1 += ds1;  t1 += dt1;
+   } while (--n);
+}
+
+/*
+ * persp_run_shift(), with no branches and little float work.  That one only
+ * branches when a run has to be halved, but on Quake's world that is one run
+ * in three.  info.errorBits is the error bound of a 16-pixel run, qStep16 the
+ * change of q over one, both for the triangle.
+ */
+static INLINE GLuint
+dualtex_run_shift( GLfloat q, GLfloat qStep, GLfloat qStep16,
+                   GLint errorBits, GLuint left )
+{
+   fi_type qMin;
+   GLint k;
+
+   /* the smaller of q at the start and at the end of the run */
+   qMin.f = q;
+   if (((fi_type *) &qStep)->i < 0)
+      qMin.f = (left >= PERSP_SUBDIV) ? q + qStep16
+                                      : q + qStep * (GLfloat) (GLint) left;
+   /* The run is halved k times, the fewest for which error / 4^k <= qMin.
+    * Positive floats compare like their bits, and dividing by 4 takes 2 off
+    * the exponent, so k is the difference of the bits over 2 << 23, rounded
+    * up, and at most PERSP_SUBDIV_SHIFT.
+    */
+   qMin.i &= ~(qMin.i >> 31);
+   k = (errorBits - qMin.i + 0xffffff) >> 24;
+   k &= ~(k >> 31);
+   k -= PERSP_SUBDIV_SHIFT;
+   k &= k >> 31;
+   return (GLuint) -k;
+}
+
+
+static INLINE void
+dualtex_world_span( GLcontext *ctx, const struct sw_span *span,
+                    const struct dualtex_info *info,
+                    GLfloat qStep16, GLint errorBits, const GLfloat start[5],
+                    const GLfloat dx[5], const GLfloat dy[5] )
+{
+   const struct dualtex_unit *u0 = &info->unit[0], *u1 = &info->unit[1];
+   const struct gl_texture_image *img1 = u1->obj->Image[u1->obj->BaseLevel];
+   const GLboolean grey = info->grey1;
+   const GLboolean less = (GLboolean) (ctx->Depth.Func == GL_LESS);
+   const GLint shift = 8 - info->rgbShift;
+   const GLuint alphaBits = (GLuint) FixedToInt(span->alpha) << 24;
+   const GLfixed dz = span->zStep;
+   GLfixed z = span->z;
+   GLuint left = span->end;
+   GLuint *dst;
+   GLushort *zb;
+   /* as in dualtex_span(), but one q */
+   GLfloat hs0 = start[0], ht0 = start[1], hs1 = start[2], ht1 = start[3];
+   GLfloat hq = start[4];
+   GLfixed sBias0, tBias0, sBias1, tBias1;   /* whole repeats, as below */
+   GLfloat sTex0, tTex0, sTex1, tTex1, invQ;
+   GLfixed sFix0, tFix0, sFix1, tFix1;
+
+   if (NOVA_UNLIKELY(span_hidden(ctx, span)))
+      return;
+
+   dst = SWRAST_CONTEXT(ctx)->Driver.ARGB32Rows[span->y] + span->x;
+   zb = (GLushort *) ctx->DrawBuffer->DepthBuffer
+      + ctx->DrawBuffer->Width * span->y + span->x;
+
+#define DUALTEX_DIVIDE							\
+   invQ = NOVA_LIKELY(hq != 0.0F) ? (1.0F / hq) : 1.0F;			\
+   sTex0 = hs0 * invQ;  tTex0 = ht0 * invQ;				\
+   sTex1 = hs1 * invQ;  tTex1 = ht1 * invQ;
+
+   DUALTEX_DIVIDE
+   /* To fixed point, less the whole repeats at the left end.  In integers
+    * those come off after the conversion (modulo 2^32 is good enough, only
+    * the bits below the texture's size are used); as floats it took twelve
+    * operations for each of the four.
+    */
+#define DUALTEX_FIXED(F)  nova_floor_fixed(F, FIXED_SHIFT)
+   sFix0 = DUALTEX_FIXED(sTex0);  tFix0 = DUALTEX_FIXED(tTex0);
+   sFix1 = DUALTEX_FIXED(sTex1);  tFix1 = DUALTEX_FIXED(tTex1);
+   sBias0 = sFix0 & u0->sRepeat;  tBias0 = tFix0 & u0->tRepeat;
+   sBias1 = sFix1 & u1->sRepeat;  tBias1 = tFix1 & u1->tRepeat;
+   sFix0 -= sBias0;  tFix0 -= tBias0;
+   sFix1 -= sBias1;  tFix1 -= tBias1;
+
+   for (;;) {
+      const GLuint runShift = dualtex_run_shift(hq, dx[4], qStep16,
+                                                errorBits, left);
+      const GLuint n = (left > (1u << runShift)) ? (1u << runShift) : left;
+      const GLfloat fn = (GLfloat) (GLint) n;
+      GLfixed sEnd0, tEnd0, sEnd1, tEnd1;
+      GLfixed ds0, dt0, ds1, dt1;
+      GLint level = 0;
+
+      if (u0->maxLevel > 0) {
+         /* dualtex_span()'s choice of mip level.  1/q is common to the four
+          * footprints, so it can wait until the largest is known.
+          */
+         fi_type dudx, dvdx, dudy, dvdy, rho;
+         GLint over;
+         dudx.f = dx[0] - sTex0 * dx[4];
+         dvdx.f = dx[1] - tTex0 * dx[4];
+         dudy.f = dy[0] - sTex0 * dy[4];
+         dvdy.f = dy[1] - tTex0 * dy[4];
+         rho.i = dudx.i & 0x7fffffff;             /* absolute values */
+         DUALTEX_IMAX(rho.i, dvdx.i & 0x7fffffff)
+         DUALTEX_IMAX(rho.i, dudy.i & 0x7fffffff)
+         DUALTEX_IMAX(rho.i, dvdy.i & 0x7fffffff)
+         rho.f = rho.f * invQ;
+         /* The number of thresholds sqrt(2) * 2^k, k >= 0, below rho, from
+          * the difference of the bits; 0x3fb504f3 is sqrt(2).
+          */
+         level = (((rho.i & 0x7fffffff) - 0x3fb504f3 - 1) >> 23) + 1;
+         level &= ~(level >> 31);
+         over = level - u0->maxLevel;
+         level -= over & ~(over >> 31);
+      }
+
+      /* perspective-correct coordinates at the right end of the run */
+      hs0 += dx[0] * fn;  ht0 += dx[1] * fn;
+      hs1 += dx[2] * fn;  ht1 += dx[3] * fn;
+      hq += dx[4] * fn;
+      DUALTEX_DIVIDE
+      sEnd0 = DUALTEX_FIXED(sTex0) - sBias0;
+      tEnd0 = DUALTEX_FIXED(tTex0) - tBias0;
+      sEnd1 = DUALTEX_FIXED(sTex1) - sBias1;
+      tEnd1 = DUALTEX_FIXED(tTex1) - tBias1;
+      ds0 = sEnd0 - sFix0;  dt0 = tEnd0 - tFix0;
+      ds1 = sEnd1 - sFix1;  dt1 = tEnd1 - tFix1;
+      if (n == (1u << runShift)) {
+         ds0 >>= runShift;  dt0 >>= runShift;
+         ds1 >>= runShift;  dt1 >>= runShift;
+      }
+      else {
+         ds0 /= (GLint) n;  dt0 /= (GLint) n;
+         ds1 /= (GLint) n;  dt1 /= (GLint) n;
+      }
+
+      {
+         const struct gl_texture_image *img0
+            = u0->obj->Image[u0->obj->BaseLevel + level];
+         const GLchan *data0 = (const GLchan *) img0->Data;
+         const GLchan *data1 = (const GLchan *) img1->Data;
+         const GLint wmask0 = img0->Width - 1,  hmask0 = img0->Height - 1;
+         const GLint wmask1 = img1->Width - 1,  hmask1 = img1->Height - 1;
+         const GLint wlog0 = img0->WidthLog2,   wlog1 = img1->WidthLog2;
+         GLfixed s0 = sFix0 >> level, t0 = tFix0 >> level;
+         GLfixed s1 = sFix1 - FIXED_HALF, t1 = tFix1 - FIXED_HALF;
+         /* can the light be stepped: ds1 and dt1 within MAXSTEP either way? */
+         const GLint x = ds1 + DUALTEX_LMCELL_MAXSTEP;
+         const GLint y = dt1 + DUALTEX_LMCELL_MAXSTEP;
+         const GLboolean lmCell = (GLboolean)
+            ((x | (2 * DUALTEX_LMCELL_MAXSTEP - x)
+              | y | (2 * DUALTEX_LMCELL_MAXSTEP - y)) >= 0);
+         ds0 >>= level;
+         dt0 >>= level;
+
+         if (NOVA_LIKELY(grey & lmCell)) {
+            if (NOVA_LIKELY(shift == 7 && !less))
+               dualtex_grey_run(DUALTEX_RUN_ARGS, 7, GL_FALSE);
+            else
+               dualtex_grey_run_any(DUALTEX_RUN_ARGS, shift, less);
+         }
+         else if (grey) {
+            dualtex_grey_run_minified(DUALTEX_RUN_ARGS, shift, less);
+         }
+         else {
+            /* coloured light: dualtex_span()'s loops into the span's colour
+             * array, then depth test and store
+             */
+            const GLint comps0 = 3, comps1 = 3;
+            const GLfixed alphaStep = 0;
+            GLfixed alpha = 0;                    /* not used, see alphaBits */
+            GLchan *dest = span->array->rgba[0];
+            const GLchan *c = dest;
+            GLfixed zz = z;
+            GLuint i;
+            if (lmCell) {
+               DUALTEX_LOOP_LMCELL(DUALTEX_NEAREST)
+            }
+            else {
+               DUALTEX_LOOP(DUALTEX_NEAREST, DUALTEX_LINEAR)
+            }
+            for (i = 0; i < n; i++) {
+               const GLuint zv = (GLuint) FixedToInt(zz);
+               if (NOVA_LIKELY(DUALTEX_ZPASS(zv, zb[i]))) {
+                  zb[i] = (GLushort) zv;
+                  dst[i] = alphaBits | ((GLuint) c[RCOMP] << 16)
+                         | ((GLuint) c[GCOMP] << 8) | (GLuint) c[BCOMP];
+               }
+               zz += dz;
+               c += 4;
+            }
+         }
+      }
+
+      left -= n;
+      if (NOVA_LIKELY(left == 0))
+         return;
+      dst += n;
+      zb += n;
+      z += dz * (GLint) n;
+      sFix0 = sEnd0;  tFix0 = tEnd0;
+      sFix1 = sEnd1;  tFix1 = tEnd1;
+   }
+#undef DUALTEX_DIVIDE
+#undef DUALTEX_FIXED
+}
+
+
+/*
+ * Is the state, already known to suit dualtex_triangle(), one that
+ * dualtex_world_triangle() can draw?
+ */
+static GLboolean
+dualtex_world_ok( const GLcontext *ctx )
+{
+   const struct gl_texture_unit *unit1 = &ctx->Texture.Unit[1];
+   const struct gl_texture_object *obj0 = ctx->Texture.Unit[0]._Current;
+   const struct gl_texture_object *obj1 = unit1->_Current;
+   const struct gl_texture_image *img0 = obj0->Image[obj0->BaseLevel];
+
+   return (GLboolean)
+      (FIXED_SHIFT == 11                 /* see DUALTEX_LOOP_LMCELL */
+       && unit1->EnvMode != GL_DECAL     /* so unit 0 is GL_REPLACE */
+       && (unit1->EnvMode != GL_COMBINE_EXT || unit1->CombineScaleShiftRGB < 2)
+       && obj0->MagFilter == GL_NEAREST
+       && obj1->MagFilter == GL_LINEAR && obj1->MinFilter == GL_LINEAR
+       && img0->TexFormat->MesaFormat == MESA_FORMAT_RGB
+       && img0->WidthLog2 <= FIXED_SHIFT
+       && span_direct_ok(ctx)
+       && SWRAST_CONTEXT(ctx)->Driver.ARGB32Rows
+       && ctx->Color._DrawDestMask == BACK_LEFT_BIT);
+}
+
+/*
+ * And the triangle: one colour, and the same q in both units?
+ */
+static INLINE GLboolean
+dualtex_world_vertices( const SWvertex *v0, const SWvertex *v1,
+                        const SWvertex *v2 )
+{
+#define COLOR_BITS(V)  (*(const GLint *) (V)->color)
+#define Q_BITS(V, U)   (((const fi_type *) (V)->texcoord[U])[3].i)
+   return (GLboolean) (((COLOR_BITS(v0) ^ COLOR_BITS(v1))
+                        | (COLOR_BITS(v0) ^ COLOR_BITS(v2))
+                        | (Q_BITS(v0, 0) ^ Q_BITS(v0, 1))
+                        | (Q_BITS(v1, 0) ^ Q_BITS(v1, 1))
+                        | (Q_BITS(v2, 0) ^ Q_BITS(v2, 1))) == 0);
+#undef COLOR_BITS
+#undef Q_BITS
+}
+
+static void
+dualtex_world_triangle( GLcontext *ctx, const SWvertex *v0,
+                        const SWvertex *v1, const SWvertex *v2 )
+{
+#define INTERP_Z 1
+#define INTERP_DUALTEX 1
+
+#define SETUP_CODE							\
+   const struct dualtex_info *info = &SWRAST_CONTEXT(ctx)->DualTex;	\
+   GLfloat qStep16 = 0.0F;						\
+   fi_type error;							\
+   span.alpha = ChanToFixed(v2->color[ACOMP]);
+
+/* once the gradients are known; error ~ n * n * |qStep| / (4 * q), n = 16 */
+#define DUALTEX_GRADIENTS						\
+   qStep16 = nova_scale(dtdx[4], PERSP_SUBDIV_SHIFT);			\
+   error.f = FABSF(qStep16) * ((GLfloat) PERSP_SUBDIV * PERSP_MAX_ERROR_K);
+
+#define RENDER_SPAN( span )						\
+   dualtex_world_span(ctx, &span, info, qStep16, error.i,		\
+                      dtLeft, dtdx, dtdy);
+
+#include "s_tritemp.h"
+}
+
+#undef DUALTEX_VERTEX
+#undef DUALTEX_GRADIENTS
+#undef DUALTEX_RGB24
+#undef DUALTEX_LIGHT_GREY
+#undef DUALTEX_IMAX
+#undef DUALTEX_RUN_PARAMS
+#undef DUALTEX_RUN_ARGS
+#undef DUALTEX_OFFSET0
+#undef DUALTEX_ZPASS
+
 #undef DUALTEX_LERP
 #undef DUALTEX_NEAREST
 #undef DUALTEX_LINEAR
@@ -2014,6 +2497,14 @@ static void dualtex_triangle( GLcontext *ctx,
                               const SWvertex *v1,
                               const SWvertex *v2 )
 {
+   const struct dualtex_info *info = &SWRAST_CONTEXT(ctx)->DualTex;
+
+   /* NOVA: most of Quake's screen */
+   if (info->world && dualtex_world_vertices(v0, v1, v2)) {
+      dualtex_world_triangle(ctx, v0, v1, v2);
+      return;
+   }
+   {
 #define INTERP_Z 1
 #define INTERP_FOG 1
 #define DEPTH_TYPE DEFAULT_SOFTWARE_DEPTH_TYPE
@@ -2021,18 +2512,13 @@ static void dualtex_triangle( GLcontext *ctx,
 #define INTERP_ALPHA 1
 #define INTERP_MULTITEX 1
 
-#define SETUP_CODE							\
-   struct dualtex_info info;						\
-   if (!dualtex_setup(ctx, &info))					\
-      return;
-
 #define RENDER_SPAN( span )			\
    span.interpMask &= ~SPAN_RGBA;		\
    span.arrayMask |= SPAN_RGBA;			\
-   dualtex_span(ctx, &span, &info);
+   dualtex_span(ctx, &span, info);
 
 #include "s_tritemp.h"
-
+   }
 }
 
 #endif /* CHAN_BITS == 8 */
@@ -2318,6 +2804,7 @@ _swrast_choose_triangle( GLcontext *ctx )
 #if CHAN_BITS == 8
                /* NOVA: texture * lightmap in fixed point, if the state fits */
                if (dualtex_usable(ctx)) {
+                  dualtex_setup(ctx, &swrast->DualTex);
                   USE(dualtex_triangle);
                }
                else

@@ -698,6 +698,7 @@ clear_teximage_fields(struct gl_texture_image *img)
    img->FetchTexel = NULL;
    img->IsCompressed = 0;
    img->CompressedSize = 0;
+   img->NovaGrey = GL_FALSE;   /* NOVA */
 }
 
 
@@ -711,6 +712,7 @@ _mesa_init_teximage_fields(GLcontext *ctx, GLenum target,
                            GLint border, GLenum internalFormat)
 {
    ASSERT(img);
+   img->NovaGrey = GL_FALSE;   /* NOVA: until the texels are known */
    img->Format = _mesa_base_tex_format( ctx, internalFormat );
    ASSERT(img->Format > 0);
    img->IntFormat = internalFormat;

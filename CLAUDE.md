@@ -10,6 +10,13 @@ the repo) using:
     -O2 -m68060 -noixemul -fno-strict-aliasing -fno-optimize-sibling-calls
     -fmessage-length=0 -trigraphs -Wno-trigraphs
 
+**That is a software float build, and stays one** (the owner's decision,
+December 2026: no `-mhard-float`). The Amiga gcc, unlike other m68k gccs, does
+not turn the FPU on for `-m68060`. Every float add, multiply or divide is a
+call to a libnix stub, which calls `mathieeesingbas.library` through its jump
+table: about five trips through Emu68's dispatcher for one operation. See
+"What a float operation costs", below; it decides most of what is worth doing.
+
 ## Ground rules
 
 - **Performance work must be general.** Fast paths are chosen from OpenGL state
@@ -17,11 +24,12 @@ the repo) using:
   does not fully handle must fall through to the original Mesa code.
 - **Prefer fixed point in inner loops.** Float divides and float<->int
   conversions are expensive on every target, and under a software-emulated
-  FPU (qemu, FS-UAE without a JIT FPU) all float work is. Float work per
-  triangle or per 16-pixel run is fine; float work per pixel is not. But do
-  not convert per-vertex or per-triangle float maths to fixed point just for
-  its own sake: on a real 68060 and on Emu68 a float add or multiply costs
-  about the same as an integer one.
+  FPU (qemu, FS-UAE without a JIT FPU) all float work is. **In the owner's
+  builds every float operation is a library call** (below), worth some 100-200
+  integer instructions, so float work per span is expensive too, and count the
+  compares and the int<->float conversions as well as the arithmetic. (This
+  used to say that a float add costs about what an integer one does on Emu68.
+  That holds only for `-mhard-float`, which is not used.)
 - **C first, assembler only on evidence.** On Emu68 the 68k code is translated
   to ARM, and the 68k FPU has no SIMD, so hand-written 68k assembly rarely
   beats gcc -O2. Only consider it for one specific loop that a profile shows is
@@ -63,6 +71,7 @@ whenever relevant state changes. Roughly, fastest to slowest:
 | `simple_textured_triangle`, `simple_z_textured_triangle` | one RGB texture, NEAREST, REPLACE/DECAL, `GL_FASTEST`, depth func LESS, nothing else enabled | integer, writes directly |
 | `affine_textured_triangle` | one RGB/RGBA texture, min filter == mag filter, `GL_FASTEST` | integer, no perspective correction |
 | `persp_textured_triangle` | as above with `GL_NICEST`, or filter is `*_MIPMAP_NEAREST` | integer, perspective divide every 16 pixels |
+| `dualtex_world_triangle` (NOVA) | the plainest case of the next row, see the eighth round | integer, one divide every 16 pixels for both units, straight into the back buffer |
 | `dualtex_triangle` (NOVA) | exactly units 0 and 1, see below | integer, divide every 16 pixels; a magnified bilinear unit 1 is stepped, not filtered per pixel |
 | `general_textured_triangle`, `multitextured_triangle` | everything else | float per pixel, texels via function pointers |
 
@@ -503,8 +512,133 @@ plain 2D lines -1.9%, depth-tested wireframe level, G-WARS -1% in play and -4%
 with an empty play field. The edge test needs its `__builtin_expect`: without
 it gcc's layout made the ordinary lines dispatch more (+1%).
 
+## Eighth round: the plain texture x lightmap path (done)
+
+Asked whether NovaMesa was as fast as it gets for FitzQuake, a breakdown of
+the model's frame by stage said no: the texturing loops were 29% of it, and
+the set-up around them (per triangle, scanline and 16-pixel run) 37%. Quake's
+spans are short, about 18 pixels, and its lightmap texels shorter, a new one
+every 3 or 4 pixels.
+
+`dualtex_world_triangle()` draws that state: unit 0 an RGB texture, nearest;
+unit 1 a bilinear RGB lightmap without mipmaps, `GL_MODULATE` or combine with
+scale 1 or 2; depth LESS or LEQUAL with writes and nothing else enabled; one
+colour; the same q in both units (`dualtex_world_ok()`,
+`dualtex_world_vertices()`). Everything else goes on as before.
+
+- One perspective divide for both units. The scan converter steps five values
+  (`INTERP_DUALTEX` in `s_tritemp.h`) and picks the step from line to line
+  from a table instead of branching.
+- Depth test, texturing and store are one loop, straight into the back buffer
+  through `Driver.ARGB32Rows` (new, `swrast.h`), which the driver clears while
+  it has no buffer.
+- A lightmap that is grey (`NovaGrey` in `struct gl_texture_image`, found out
+  as `glTexImage2D` and `glTexSubImage2D` store it) is filtered and applied as
+  one channel. Quake's are grey unless there is a `.lit` file; coloured ones
+  take the older loops and gain less.
+- Texture sizes are powers of two, so the divides by them are multiplies; the
+  run length (`dualtex_run_shift()`) and the mip level are worked out from the
+  floats' bits, with no branches and no float compares.
+- `dualtex_setup()` runs once per state change, not per triangle, for the
+  older path too (`SWcontext.DualTex`).
+
+**Byte-identical**: every frame of demo1-3 (3047) and 400 of demo2 with
+`gl_overbright 0`, 150 of demo3 at 640x480, as 68k code; `geom`; and `bench`
+over 720 combinations of state, natively, as 68k code and with the address
+sanitizer. `test/hostbench/btest.sh` is that last test: `bench` has new
+settings (`GREY`, `LMSCALE`, `LESS`) for states FitzQuake never draws. It
+found a wrong saturation with scale 1 under a minified lightmap that all the
+demos had missed. Texture values in a test must be odd as well as even: with
+an all-even red channel it passed.
+
+In the model with FPU code (as all the rounds above were measured), 40 frames
+each: demo1 from 300 23.6 -> 13.8 ms a frame, demo1 from 600 24.9 -> 16.1,
+demo2 from 300 22.6 -> 13.8, demo3 from 300 35.7 -> 23.2. `bench` with its
+coloured lightmap 18.7 -> 14.6. For the owner's software float builds see the
+next section.
+
+## What a float operation costs (the owner's PiStorm, 10 fps)
+
+The owner measured about **10 fps** in FitzQuake at 320x240 where the model
+said 28 to 44. The reason, as far as can be told off the machine:
+`test/emu68model/` had always run FPU code (m68k-linux gcc turns the FPU on for
+`-m68060`), and the owner's builds have none. With `m68k-amigaos-gcc 13.3 -m68060 -noixemul` NovaMesa has at least
+6758 calls to float routines. What they are (libnix `libm.a` and libgcc):
+
+| | what runs | dispatches |
+|---|---|---|
+| `+ - * /` (`___addsf3` ...) | stub, `jsr` into `mathieeesingbas.library`'s jump jump table, `jmp`, the library's function, two returns | 5 |
+| `<` `>=` ... (`___gesf2` ...) | an integer compare, `>` and `>=` through a second call, several branches | 2-8 |
+| int to float (`___floatsisf`) | through double: `___floatsidf`, `___truncdfsf2` | 6 and more |
+| float to int (`___fixsfsi`) | through double too | 6 and more |
+
+Looked at on the way: a debug build (the owner's is `-O2 -DNDEBUG`); the Pi's
+caches (simulated in a copy of the model: 48 KB instruction, 32 KB data, 1 MB
+L2: +15% to +25%, not three times); instruction cache flushes, after which
+Emu68 checks everything it has translated again (neither FitzQuake nor SDL
+asks for one; whether AHI or the graphics card's driver does is not known).
+
+To model a software float build, m68k-linux gcc's `-msoft-float` with copies
+of those routines linked in front of libgcc's, and glibc's maths functions
+wrapped to return in d0/d1; it draws the same pixels as the FPU build.
+Modelled, demo1 frames 300 to 305: 210 ms a frame before the eighth round, 146
+after it (-31%), against 23 and 13 with the FPU. The machine's 100 ms is half
+the model's 210, so the model charges these calls about twice what they cost;
+it is still the only build of it anywhere near the measured time.
+
+## Ninth round: software float (done)
+
+With the owner's flags as they are, two things (see the section above for why):
+
+**`src/amiga/softfloat.c`** has the compiler's float routines (`__mulsf3`,
+`__addsf3`, the compares, the conversions) in integer code: one call, one
+return, no branch in the usual case that Emu68 guesses wrong, and nothing a
+68020 to 68060 does not have in hardware. A program that links NovaMesa before
+`-lm` gets them for all of its code, FitzQuake's own included; that is where
+the library already stands in the link line. With `-mhard-float` the file is
+empty. Bit for bit what the FPU gives: `test/hostbench/sftest.c` compares
+every routine with the PC's floats, 485 million results without a difference.
+Run it after any change there. They would serve the owner's other ports as
+they are; the file needs nothing of Mesa's.
+
+**Conversions on the float's bits** (`mmath.h`: `nova_round_scaled()`,
+`nova_floor_fixed()`, `nova_scale()`). `FloatToFixed` was four float
+operations and is now a shift of the mantissa in line; `IROUND`, `IFLOOR`,
+`ICEIL` and `FixedToFloat` likewise. `dualtex_world_span()` takes its texture
+coordinates to fixed point that way, takes the whole repeats off as integers,
+and `dualtex_run_shift()` has its error bound worked out per triangle.
+
+Modelled as a software float build, demo1 frames 60 to 62: 340 ms a frame
+before the eighth round, 262 after it, 197 with `softfloat.c`, 136 with the
+conversions. demo1 frames 300 to 305: 210, 146 and, with both, 67.
+
+Not quite identical this time: coordinates are rounded down where the cast
+used to round towards zero, 1/2048 of a texel for a negative one. With the
+old rounding put back `btest.sh` finds no difference, so that is all of it.
+In 40 images of FitzQuake's demo2 and demo3 it changes 0.003% of the pixels.
+
+Checked with the owner's compiler too: `bench` built with
+`m68k-amigaos-gcc 13.3 -m68060 -noixemul`, NovaMesa as a library, run under
+vamos (`pip install amitools greenlet machine68k`), old and new: the same
+checksums in all 30 configurations, and the same as on a PC. The toolchain is
+the release `toolchain-gcc13.3-20261220` of NovaCoderX/DOSBox. (`-m68060` must
+stay off the *link* line, as it is in the owner's makefiles: with it that
+toolchain links maths functions that return in fp0 to code that looks in d0,
+and `sqrt(2)` is 0.)
+
+What is left is still mostly float: about 470,000 multiplies and 400,000 adds
+a frame, `__mulsf3` 27% of the frame, `__addsf3` and `__subsf3` 24%.
+
 ## Ideas not done yet
 
+- **Fewer float operations**, which is where the time of a software float
+  build is (ninth round). In order of promise: `dualtex_world_span()` in fixed
+  point altogether (its five values, the perspective divide and the mip level
+  are still floats, some 20 operations a run of 16 pixels); the same for
+  `affine_mip_textured_triangle` (alias models), which also has unit 0's
+  gradients worked out per small triangle; `transform_points3_general` and the
+  clip test. After that `__mulsf3` and `__addsf3` in assembler: gcc's take 75
+  and 60 instructions.
 - **Direct blended lines and points in the driver.** Flat blended triangles
   are done (fifth round). Blended lines and points, and smooth shaded blended
   triangles, still go through swrast's generic functions and span pipeline

@@ -813,6 +813,43 @@ _mesa_store_teximage1d(GLcontext *ctx, GLenum target, GLint level,
 
 
 /*
+ * NOVA: are all three channels equal in every texel of this rectangle?
+ *
+ * Lightmaps are usually RGB textures that hold grey light, and
+ * dualtex_world_triangle() (swrast/s_triangle.c) can filter and apply those as
+ * one channel instead of three.  2D images are looked at as they are stored
+ * (NovaGrey in struct gl_texture_image); a coloured one is normally given up
+ * on at its first few texels.  Anything not looked at counts as coloured.
+ */
+static GLboolean
+nova_rgb_is_grey( const GLcontext *ctx, const struct gl_texture_image *img,
+                  GLint x, GLint y, GLint w, GLint h )
+{
+   GLint i, j;
+   if (img->IsCompressed
+       || img->TexFormat->MesaFormat != MESA_FORMAT_RGB
+       || img->Border != 0
+       || (ctx->_ImageTransferState & IMAGE_CONVOLUTION_BIT))  /* resizes */
+      return GL_FALSE;
+   for (j = 0; j < h; j++) {
+      const GLubyte *p = (const GLubyte *) img->Data
+                       + 3 * ((y + j) * (GLint) img->Width + x);
+      for (i = 0; i < w; i++, p += 3) {
+         if ((p[0] ^ p[1]) | (p[0] ^ p[2]))
+            return GL_FALSE;
+      }
+   }
+   return GL_TRUE;
+}
+
+
+/* NOVA: an RGB texel may be read as a 32-bit word (DUALTEX_RGB24 in
+ * swrast/s_triangle.c), which goes one byte past the last one.
+ */
+#define NOVA_TEXEL_PAD 4
+
+
+/*
  * This is the software fallback for Driver.TexImage2D()
  * and Driver.CopyTexImage2D().
  * The texture image type will be GLchan.
@@ -850,7 +887,7 @@ _mesa_store_teximage2d(GLcontext *ctx, GLenum target, GLint level,
       sizeInBytes = texImage->CompressedSize;
    else
       sizeInBytes = postConvWidth * postConvHeight * texelBytes;
-   texImage->Data = MESA_PBUFFER_ALLOC(sizeInBytes);
+   texImage->Data = MESA_PBUFFER_ALLOC(sizeInBytes + NOVA_TEXEL_PAD);
    if (!texImage->Data) {
       _mesa_error(ctx, GL_OUT_OF_MEMORY, "glTexImage2D");
       return;
@@ -878,6 +915,8 @@ _mesa_store_teximage2d(GLcontext *ctx, GLenum target, GLint level,
                               0, /* dstImageStride */
                               format, type, pixels, packing);
    }
+
+   texImage->NovaGrey = nova_rgb_is_grey(ctx, texImage, 0, 0, width, height);
 
    /* GL_SGIS_generate_mipmap */
    if (level == texObj->BaseLevel && texObj->GenerateMipmap) {
@@ -1047,6 +1086,11 @@ _mesa_store_texsubimage2d(GLcontext *ctx, GLenum target, GLint level,
                               0, /* dstImageStride */
                               format, type, pixels, packing);
    }
+
+   /* NOVA: a grey image stays so only if what goes into it is grey */
+   if (texImage->NovaGrey)
+      texImage->NovaGrey = nova_rgb_is_grey(ctx, texImage, xoffset, yoffset,
+                                            width, height);
 
    /* GL_SGIS_generate_mipmap */
    if (level == texObj->BaseLevel && texObj->GenerateMipmap) {
@@ -2049,7 +2093,7 @@ _mesa_generate_mipmap(GLcontext *ctx, GLenum target,
          bytesPerTexel = srcImage->TexFormat->TexelBytes;
          ASSERT(dstWidth * dstHeight * dstDepth * bytesPerTexel > 0);
          dstImage->Data = MESA_PBUFFER_ALLOC(dstWidth * dstHeight * dstDepth
-                                             * bytesPerTexel);
+                                             * bytesPerTexel + NOVA_TEXEL_PAD);
          if (!dstImage->Data) {
             _mesa_error(ctx, GL_OUT_OF_MEMORY, "generating mipmaps");
             return;

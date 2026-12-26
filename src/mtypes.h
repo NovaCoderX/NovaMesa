@@ -814,6 +814,8 @@ struct gl_texture_format {
 
 /* Texture image record */
 struct gl_texture_image {
+   GLboolean NovaGrey;		/* NOVA: known to be an RGB image with r == g == b
+				 * in every texel, see texstore.c */
    GLenum Format;		/* GL_ALPHA, GL_LUMINANCE, GL_LUMINANCE_ALPHA,
 				 * GL_INTENSITY, GL_RGB, GL_RGBA,
                                  * GL_COLOR_INDEX or GL_DEPTH_COMPONENT only.

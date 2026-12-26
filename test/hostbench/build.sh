@@ -18,6 +18,7 @@
 #       ONLY=hint,filter,mode out/bench ...      run a single configuration
 #       out/geom [width height frames [ppm-prefix]]
 #       ONLY=n out/geom ...                      run a single workload
+#       sftest.c                                 the software float routines, see its first lines
 #       out/lines [count]                        (CFLAGS=-fsanitize=address TAG=asan to build it with)
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)

@@ -1222,6 +1222,7 @@ static void amesa_display_init_pointers(GLcontext* gl_ctx) {
 	swdd->BlendRGBASpan = blend_rgba_span;
 	swdd->WriteRGBASpanDepth = write_rgba_span_depth;	// NOVA
 	swdd->BlendRGBAPixels = blend_rgba_pixels;
+	swdd->ARGB32Rows = ((AMesaContext*) gl_ctx->DriverCtx)->row;	// NOVA: for dualtex_world_triangle()
 
 	// Initialize the TNL driver interface...
 	tnl_ctx->Driver.RunPipeline = _tnl_run_pipeline;
@@ -1292,6 +1293,10 @@ void amesa_display_shutdown(AMesaContext* a_ctx) {
 	_mesa_debug(NULL, "amesa_display_shutdown()....\n");
 
 	if (a_ctx->row) {
+		// NOVA: swrast must not draw through the old table.
+		if (a_ctx->gl_ctx) {
+			_swrast_GetDeviceDriverReference(a_ctx->gl_ctx)->ARGB32Rows = NULL;
+		}
 		FreeVec(a_ctx->row);
 		a_ctx->row = NULL;
 	}
