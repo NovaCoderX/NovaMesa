@@ -1,5 +1,5 @@
 /*
- * NOVA: the compiler's software float routines, in integer code.
+ * NOVA: the compiler's software float routines, without libraries.
  *
  * m68k-amigaos-gcc does not use the FPU unless told to (-mhard-float), so in a
  * plain -m68060 build each float operation is a call to one of the functions
@@ -11,11 +11,20 @@
  * a million of them a frame.
  *
  * These do the work in place: one call, one return, and no branch in the
- * usual case that Emu68 guesses wrong (test/emu68model/).  They use only what
- * every 68020 to 68060 has in hardware, no 64-bit multiply or divide.
+ * usual case that Emu68 guesses wrong (test/emu68model/).
+ *
+ * + - * / and int to float have the FPU do it if there is one, with
+ * instructions that all of them have, 68881 to 68060.  That needs no compiler
+ * flag: how the functions are called and what they return is the same, only
+ * their insides differ, and mathieeesingbas.library uses the FPU too.  What it
+ * asks for is what that library asks for: fp0 is not kept, so no floats in
+ * interrupt code.  Without an FPU (68LC060, 68EC020...), and for everything
+ * else here, there is integer code that uses only what every 68020 to 68060
+ * has in hardware, no 64-bit multiply or divide.  Both give the same results.
+ * -DNOVA_SOFTFLOAT_INTEGER leaves the FPU out.
  *
  * Results are IEEE 754 single precision, rounded to nearest or even, bit for
- * bit what the FPU gives, denormals, infinities and signed zeros included
+ * bit, denormals, infinities and signed zeros included
  * (test/hostbench/sftest.c).  Which NaN comes out of a NaN is not kept.
  *
  * Linked before -lm and libgcc, as a library of its own objects is, they
@@ -34,6 +43,7 @@ typedef int s32;
 typedef unsigned long long u64;
 
 #define UNLIKELY(x)  __builtin_expect(!!(x), 0)
+#define LIKELY(x)    __builtin_expect(!!(x), 1)
 
 #define SIGN      0x80000000u
 #define INF       0x7f800000u
@@ -43,6 +53,64 @@ typedef unsigned long long u64;
 
 /* not a normal number: zero, denormal, infinity or NaN */
 #define ODD(u)  ((u32) ((((u) >> 23) & 255) - 1) >= 254)
+
+#if (defined(__mc68020__) || defined(__mc68030__) || defined(__mc68040__) \
+     || defined(__mc68060__)) && !defined(NOVA_SOFTFLOAT_INTEGER)
+
+/* 1 if there is an FPU, -1 if not, 0 as long as nobody has looked */
+static s32 have_fpu;
+
+/*
+ * Asks exec, once: AttnFlags says 68881, 68882 or the FPU of a 68040 or 68060.
+ * Not from a constructor, others of those may use floats before it.
+ */
+static __attribute__((noinline)) void
+look_for_fpu(void)
+{
+#ifdef __amigaos__
+   const unsigned char *const *volatile execbase
+      = (const unsigned char *const *) 4;
+   const unsigned short attnflags
+      = *(const unsigned short *) (*execbase + 296);
+   have_fpu = (attnflags & 0x70) ? 1 : -1;
+#else
+   have_fpu = 1;                        /* the test builds */
+#endif
+}
+
+/*
+ * The usual way out of a function.  The operands are where the caller put
+ * them, on the stack.  The FPU calculates with more bits than a float has, and
+ * with at least 50 rounding twice makes no difference for these four.
+ */
+#define ON_FPU(OP, A, B)						\
+   if (LIKELY(have_fpu > 0)) {						\
+      u32 r_;								\
+      __asm__ ("fmove.s %1,%%fp0\n\t"					\
+               OP ".s %2,%%fp0\n\t"					\
+               "fmove.s %%fp0,%0"					\
+               : "=d" (r_) : "m" (A), "m" (B) : "fp0");			\
+      return r_;							\
+   }
+#define INT_ON_FPU(I)							\
+   if (LIKELY(have_fpu > 0)) {						\
+      u32 r_;								\
+      __asm__ ("fmove.l %1,%%fp0\n\t"					\
+               "fmove.s %%fp0,%0"					\
+               : "=d" (r_) : "m" (I) : "fp0");				\
+      return r_;							\
+   }
+/* and the other way out begins with this */
+#define LOOK_FOR_FPU							\
+   if (UNLIKELY(have_fpu == 0))						\
+      look_for_fpu();
+
+#else
+#define ON_FPU(OP, A, B)
+#define INT_ON_FPU(I)
+#define LOOK_FOR_FPU
+#endif
+
 
 /*
  * Put together sign, exponent e (1..254) and q: the 24-bit mantissa, leading
@@ -136,12 +204,13 @@ mul_odd(u32 a, u32 b)
    return pack_any(sign, e - 126, mul24(ma, mb));
 }
 
-u32
-__mulsf3(u32 a, u32 b)
+static __attribute__((noinline)) u32
+mul_int(u32 a, u32 b)
 {
    const s32 ea = (a >> 23) & 255, eb = (b >> 23) & 255;
    u32 q, top;
    s32 e;
+   LOOK_FOR_FPU
    if (UNLIKELY((u32) (ea - 1) >= 254))
       return mul_odd(a, b);
    if (UNLIKELY((u32) (eb - 1) >= 254))
@@ -153,6 +222,13 @@ __mulsf3(u32 a, u32 b)
    if (UNLIKELY((u32) (e - 1) >= 254))
       return mul_odd(a, b);
    return PACK((a ^ b) & SIGN, e, q);
+}
+
+u32
+__mulsf3(u32 a, u32 b)
+{
+   ON_FPU("fmul", a, b)
+   return mul_int(a, b);
 }
 
 
@@ -179,12 +255,13 @@ div_odd(u32 a, u32 b)
    return pack_any(sign, e + 127, div24(ma, mb));
 }
 
-u32
-__divsf3(u32 a, u32 b)
+static __attribute__((noinline)) u32
+div_int(u32 a, u32 b)
 {
    const s32 ea = (a >> 23) & 255, eb = (b >> 23) & 255;
    u32 q, top;
    s32 e;
+   LOOK_FOR_FPU
    if (UNLIKELY((u32) (ea - 1) >= 254))
       return div_odd(a, b);
    if (UNLIKELY((u32) (eb - 1) >= 254))
@@ -196,6 +273,13 @@ __divsf3(u32 a, u32 b)
    if (UNLIKELY((u32) (e - 1) >= 254))
       return div_odd(a, b);
    return PACK((a ^ b) & SIGN, e, q);
+}
+
+u32
+__divsf3(u32 a, u32 b)
+{
+   ON_FPU("fdiv", a, b)
+   return div_int(a, b);
 }
 
 
@@ -233,11 +317,12 @@ add_odd(u32 a, u32 b)
    return pack_any(sign, ea + 1, ma);
 }
 
-static inline __attribute__((always_inline)) u32
-add(u32 a, u32 b)
+static __attribute__((noinline)) u32
+add_int(u32 a, u32 b)
 {
    s32 ea, eb, sh, lz, e;
    u32 x, m, sub;
+   LOOK_FOR_FPU
    {
       /* the one further from zero into a */
       const s32 d = (s32) (a & ~SIGN) - (s32) (b & ~SIGN);
@@ -278,13 +363,15 @@ add(u32 a, u32 b)
 u32
 __addsf3(u32 a, u32 b)
 {
-   return add(a, b);
+   ON_FPU("fadd", a, b)
+   return add_int(a, b);
 }
 
 u32
 __subsf3(u32 a, u32 b)
 {
-   return add(a, b ^ SIGN);
+   ON_FPU("fsub", a, b)
+   return add_int(a, b ^ SIGN);
 }
 
 u32
@@ -326,13 +413,21 @@ from_u32(u32 sign, u32 u)
    return PACK(sign, 158 - lz, u);
 }
 
-u32
-__floatsisf(s32 i)
+static __attribute__((noinline)) u32
+from_int(s32 i)
 {
    const s32 s = i >> 31;
+   LOOK_FOR_FPU
    if (UNLIKELY(i == 0))
       return 0;
    return from_u32((u32) s & SIGN, ((u32) i ^ (u32) s) - (u32) s);
+}
+
+u32
+__floatsisf(s32 i)
+{
+   INT_ON_FPU(i)
+   return from_int(i);
 }
 
 u32

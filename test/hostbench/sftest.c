@@ -6,6 +6,14 @@
  * x86-64 rounds single precision as the 68k's FPU does with single precision
  * instructions.  Operands are random bits, random sizes, and every pair of a
  * list of awkward ones.
+ *
+ * That tests the integer code.  The paths through the FPU need a 68k build:
+ *
+ *   m68k-linux-gnu-gcc -static -m68060 -O2 -Dsf_test -o out/sftest_m68k sftest.c
+ *   qemu-m68k-static out/sftest_m68k 5       (and with -DNOVA_SOFTFLOAT_INTEGER)
+ *
+ * They calculate with more bits and round twice, in extended precision on a
+ * real FPU and in double precision under Emu68; the latter is checked here.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,10 +58,25 @@ static void both(u32 a, u32 b)
 {
    volatile F x, y, r;
    x.u = a; y.u = b;
+#ifndef __m68k__
    r.f = x.f + y.f; check("add", a, b, t_add(a, b), r.u);
    r.f = x.f - y.f; check("sub", a, b, t_sub(a, b), r.u);
    r.f = x.f * y.f; check("mul", a, b, t_mul(a, b), r.u);
    r.f = x.f / y.f; check("div", a, b, t_div(a, b), r.u);
+   r.f = (float) ((double) x.f + y.f); check("add twice rounded", a, b, t_add(a, b), r.u);
+   r.f = (float) ((double) x.f - y.f); check("sub twice rounded", a, b, t_sub(a, b), r.u);
+   r.f = (float) ((double) x.f * y.f); check("mul twice rounded", a, b, t_mul(a, b), r.u);
+   r.f = (float) ((double) x.f / y.f); check("div twice rounded", a, b, t_div(a, b), r.u);
+#else
+   /* Not against gcc's floats here: its fsmul and the like round to 24 bits
+    * and the store then rounds a denormal again, so those are not exact.  The
+    * integer code is, by the test on the PC.
+    */
+   check("add", a, b, t_add(a, b), add_int(a, b));
+   check("sub", a, b, t_sub(a, b), add_int(a, b ^ SIGN));
+   check("mul", a, b, t_mul(a, b), mul_int(a, b));
+   check("div", a, b, t_div(a, b), div_int(a, b));
+#endif
    check("lt", a, b, t_lt(a, b) < 0, x.f < y.f);
    check("le", a, b, t_le(a, b) <= 0, x.f <= y.f);
    check("gt", a, b, t_gt(a, b) > 0, x.f > y.f);
@@ -79,7 +102,9 @@ static void dbl(u64 u)
    volatile D d; volatile F r;
    d.u = u;
    r.f = (float) d.d;
+#ifndef __m68k__      /* the same: gcc's cast rounds a denormal twice */
    check("trunc", u >> 32, (u32) u, t_trunc(u >> 32, (u32) u), r.u);
+#endif
 }
 
 int main(int argc, char **argv)
