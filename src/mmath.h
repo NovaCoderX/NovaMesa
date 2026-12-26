@@ -221,6 +221,83 @@ do {						\
 
 #define GET_FLOAT_BITS(x) ((fi_type *) &(x))->i
 
+
+/*
+ * NOVA: conversions done on the float's bits.
+ *
+ * In a software float build (m68k-amigaos-gcc without -mhard-float, which is
+ * how this library is built) each float operation is a function call.  A
+ * conversion to fixed point took four of them -- times 2048, a compare, plus
+ * or minus a half, and the conversion -- for what is a shift of the mantissa.
+ * These are 10 to 20 integer instructions in line.
+ *
+ * NOVA_SOFT_FLOAT is set in such a build.  Where the FPU is used its own
+ * instructions are shorter, and only nova_floor_fixed() is used there.
+ */
+#if (defined(__mc68000__) || defined(__m68k__)) && !defined(__HAVE_68881__)
+#define NOVA_SOFT_FLOAT 1
+#endif
+
+#ifdef __GNUC__
+#define NOVA_RARELY(x)  __builtin_expect(!!(x), 0)
+#else
+#define NOVA_RARELY(x)  (x)
+#endif
+
+/* f * 2^scale rounded to the nearest int, halves away from zero */
+static INLINE int nova_round_scaled(float f, int scale)
+{
+   fi_type u;
+   int s, sh;
+   unsigned int m;
+   u.f = f;
+   s = u.i >> 31;
+   sh = 156 - scale - ((u.i >> 23) & 255);   /* one less than to the integer */
+   m = (((unsigned int) u.i & 0x007fffff) | 0x00800000) << 7;
+   if (NOVA_RARELY(sh < 0))
+      return s ? (int) 0x80000000 : 0x7fffffff;
+   sh -= 31;
+   sh = 31 + (sh & (sh >> 31));              /* at most 31, which leaves 0 */
+   m = ((m >> sh) + 1) >> 1;
+   return ((int) m ^ s) - s;
+}
+
+/* floor(f * 2^scale), modulo 2^32 if that is too large for an int */
+static INLINE int nova_floor_fixed(float f, int scale)
+{
+   fi_type u;
+   int s, sh;
+   unsigned int m, r;
+   u.f = f;
+   s = u.i >> 31;
+   sh = 157 - scale - ((u.i >> 23) & 255);
+   m = (((unsigned int) u.i & 0x007fffff) | 0x00800000) << 7;
+   if (NOVA_RARELY(sh < 0)) {
+      sh = -sh;
+      r = (sh > 31) ? 0 : m << sh;
+      return ((int) r ^ s) - s;
+   }
+   if (NOVA_RARELY((u.i & 0x7f800000) == 0))
+      return 0;                              /* (denormals too) */
+   sh -= 31;
+   sh = 31 + (sh & (sh >> 31));
+   r = m >> sh;
+   /* -r, or for a negative f with a fraction -r - 1 */
+   m = (0u - (m - (r << sh))) >> 31;
+   return ((int) (r + (m & (unsigned int) s)) ^ s) - s;
+}
+
+/* f * 2^scale, for results that stay normal numbers */
+static INLINE float nova_scale(float f, int scale)
+{
+   fi_type u;
+   u.f = f;
+   if (NOVA_RARELY(((u.i >> 23) & 255) <= 32))
+      return 0.0F;                           /* zero, or as good as */
+   u.i += scale * (1 << 23);
+   return u.f;
+}
+
 /*
  * Float -> Int conversions (rounding, floor, ceiling)
  */
@@ -347,6 +424,14 @@ float asm_sqrt (float x);
 
 
 #endif /* assembly/optimized IROUND, IROUND_POS, IFLOOR, ICEIL macros */
+
+
+/* NOVA: without the FPU, see nova_round_scaled() */
+#if defined(NOVA_SOFT_FLOAT) && !defined(IROUND)
+#define IROUND(x)      nova_round_scaled(x, 0)
+#define IFLOOR(x)      nova_floor_fixed(x, 0)
+#define ICEIL(x)       (-nova_floor_fixed(-(x), 0))
+#endif
 
 
 /* default IROUND macro */
@@ -615,13 +700,21 @@ do {									\
 #endif
 #define FIXED_INT_MASK  (~FIXED_FRAC_MASK)
 #define FIXED_EPSILON   1
+#ifdef NOVA_SOFT_FLOAT
+#define FloatToFixed(X) nova_round_scaled(X, FIXED_SHIFT)   /* NOVA */
+#else
 #define FloatToFixed(X) (IROUND((X) * FIXED_SCALE))
+#endif
 #define IntToFixed(I)   ((I) << FIXED_SHIFT)
 #define FixedToInt(X)   ((X) >> FIXED_SHIFT)
 #define FixedToUns(X)   (((unsigned int)(X)) >> FIXED_SHIFT)
 #define FixedCeil(X)    (((X) + FIXED_ONE - FIXED_EPSILON) & FIXED_INT_MASK)
 #define FixedFloor(X)   ((X) & FIXED_INT_MASK)
+#ifdef NOVA_SOFT_FLOAT
+#define FixedToFloat(X) nova_scale((GLfloat) (X), -FIXED_SHIFT)   /* NOVA */
+#else
 #define FixedToFloat(X) ((X) * (1.0F / FIXED_SCALE))
+#endif
 #define PosFloatToFixed(X)      FloatToFixed(X)
 #define SignedFloatToFixed(X)   FloatToFixed(X)
 

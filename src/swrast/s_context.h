@@ -114,7 +114,7 @@ struct dualtex_unit
    GLint maxLevel;           /* highest usable mip level relative to BaseLevel;
                               * zero when not mipmapping */
    GLfloat width, height;    /* size of the base level, in texels */
-   GLfloat invWidth, invHeight;   /* exact, the sizes are powers of two */
+   GLfixed sRepeat, tRepeat; /* masks for the whole repeats in a coordinate */
 };
 
 struct dualtex_info

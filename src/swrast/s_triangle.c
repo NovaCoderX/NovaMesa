@@ -1505,8 +1505,8 @@ dualtex_setup( const GLcontext *ctx, struct dualtex_info *info )
                    ? 0 : (obj->_MaxLevel - obj->BaseLevel);
       du->width = (GLfloat) img->Width;
       du->height = (GLfloat) img->Height;
-      du->invWidth = 1.0F / du->width;
-      du->invHeight = 1.0F / du->height;
+      du->sRepeat = -(GLfixed) (img->Width << FIXED_SHIFT);
+      du->tRepeat = -(GLfixed) (img->Height << FIXED_SHIFT);
    }
 
    info->rgbShift = (unit1->EnvMode == GL_COMBINE_EXT)
@@ -2193,27 +2193,30 @@ dualtex_grey_run_minified( DUALTEX_RUN_PARAMS, GLint shift, GLboolean less )
 }
 
 /*
- * persp_run_shift(), with no branches.  That one only branches when a run has
- * to be halved, but on Quake's world that is one run in three.
+ * persp_run_shift(), with no branches and little float work.  That one only
+ * branches when a run has to be halved, but on Quake's world that is one run
+ * in three.  info.errorBits is the error bound of a 16-pixel run, qStep16 the
+ * change of q over one, both for the triangle.
  */
 static INLINE GLuint
-dualtex_run_shift( GLfloat q, GLfloat qStep, GLuint left )
+dualtex_run_shift( GLfloat q, GLfloat qStep, GLfloat qStep16,
+                   GLint errorBits, GLuint left )
 {
-   const GLint more = (GLint) left - PERSP_SUBDIV;
-   const GLint len = PERSP_SUBDIV + (more & (more >> 31));
-   const GLfloat a = FABSF(qStep);
-   fi_type qMin, e;
+   fi_type qMin;
    GLint k;
 
-   qMin.f = q + (qStep - a) * (0.5F * (GLfloat) len);
-   e.f = a * ((GLfloat) (PERSP_SUBDIV * PERSP_SUBDIV) * PERSP_MAX_ERROR_K);
-   /* The run is halved k times, the fewest for which e / 4^k <= qMin.
+   /* the smaller of q at the start and at the end of the run */
+   qMin.f = q;
+   if (((fi_type *) &qStep)->i < 0)
+      qMin.f = (left >= PERSP_SUBDIV) ? q + qStep16
+                                      : q + qStep * (GLfloat) (GLint) left;
+   /* The run is halved k times, the fewest for which error / 4^k <= qMin.
     * Positive floats compare like their bits, and dividing by 4 takes 2 off
     * the exponent, so k is the difference of the bits over 2 << 23, rounded
     * up, and at most PERSP_SUBDIV_SHIFT.
     */
    qMin.i &= ~(qMin.i >> 31);
-   k = (e.i - qMin.i + 0xffffff) >> 24;
+   k = (errorBits - qMin.i + 0xffffff) >> 24;
    k &= ~(k >> 31);
    k -= PERSP_SUBDIV_SHIFT;
    k &= k >> 31;
@@ -2223,7 +2226,8 @@ dualtex_run_shift( GLfloat q, GLfloat qStep, GLuint left )
 
 static INLINE void
 dualtex_world_span( GLcontext *ctx, const struct sw_span *span,
-                    const struct dualtex_info *info, const GLfloat start[5],
+                    const struct dualtex_info *info,
+                    GLfloat qStep16, GLint errorBits, const GLfloat start[5],
                     const GLfloat dx[5], const GLfloat dy[5] )
 {
    const struct dualtex_unit *u0 = &info->unit[0], *u1 = &info->unit[1];
@@ -2240,7 +2244,7 @@ dualtex_world_span( GLcontext *ctx, const struct sw_span *span,
    /* as in dualtex_span(), but one q */
    GLfloat hs0 = start[0], ht0 = start[1], hs1 = start[2], ht1 = start[3];
    GLfloat hq = start[4];
-   GLfloat sBias0, tBias0, sBias1, tBias1;
+   GLfixed sBias0, tBias0, sBias1, tBias1;   /* whole repeats, as below */
    GLfloat sTex0, tTex0, sTex1, tTex1, invQ;
    GLfixed sFix0, tFix0, sFix1, tFix1;
 
@@ -2257,17 +2261,22 @@ dualtex_world_span( GLcontext *ctx, const struct sw_span *span,
    sTex1 = hs1 * invQ;  tTex1 = ht1 * invQ;
 
    DUALTEX_DIVIDE
-   sBias0 = (GLfloat) IFLOOR(sTex0 * u0->invWidth) * u0->width;
-   tBias0 = (GLfloat) IFLOOR(tTex0 * u0->invHeight) * u0->height;
-   sBias1 = (GLfloat) IFLOOR(sTex1 * u1->invWidth) * u1->width;
-   tBias1 = (GLfloat) IFLOOR(tTex1 * u1->invHeight) * u1->height;
-   sFix0 = (GLfixed) ((sTex0 - sBias0) * FIXED_SCALE);
-   tFix0 = (GLfixed) ((tTex0 - tBias0) * FIXED_SCALE);
-   sFix1 = (GLfixed) ((sTex1 - sBias1) * FIXED_SCALE);
-   tFix1 = (GLfixed) ((tTex1 - tBias1) * FIXED_SCALE);
+   /* To fixed point, less the whole repeats at the left end.  In integers
+    * those come off after the conversion (modulo 2^32 is good enough, only
+    * the bits below the texture's size are used); as floats it took twelve
+    * operations for each of the four.
+    */
+#define DUALTEX_FIXED(F)  nova_floor_fixed(F, FIXED_SHIFT)
+   sFix0 = DUALTEX_FIXED(sTex0);  tFix0 = DUALTEX_FIXED(tTex0);
+   sFix1 = DUALTEX_FIXED(sTex1);  tFix1 = DUALTEX_FIXED(tTex1);
+   sBias0 = sFix0 & u0->sRepeat;  tBias0 = tFix0 & u0->tRepeat;
+   sBias1 = sFix1 & u1->sRepeat;  tBias1 = tFix1 & u1->tRepeat;
+   sFix0 -= sBias0;  tFix0 -= tBias0;
+   sFix1 -= sBias1;  tFix1 -= tBias1;
 
    for (;;) {
-      const GLuint runShift = dualtex_run_shift(hq, dx[4], left);
+      const GLuint runShift = dualtex_run_shift(hq, dx[4], qStep16,
+                                                errorBits, left);
       const GLuint n = (left > (1u << runShift)) ? (1u << runShift) : left;
       const GLfloat fn = (GLfloat) (GLint) n;
       GLfixed sEnd0, tEnd0, sEnd1, tEnd1;
@@ -2303,10 +2312,10 @@ dualtex_world_span( GLcontext *ctx, const struct sw_span *span,
       hs1 += dx[2] * fn;  ht1 += dx[3] * fn;
       hq += dx[4] * fn;
       DUALTEX_DIVIDE
-      sEnd0 = (GLfixed) ((sTex0 - sBias0) * FIXED_SCALE);
-      tEnd0 = (GLfixed) ((tTex0 - tBias0) * FIXED_SCALE);
-      sEnd1 = (GLfixed) ((sTex1 - sBias1) * FIXED_SCALE);
-      tEnd1 = (GLfixed) ((tTex1 - tBias1) * FIXED_SCALE);
+      sEnd0 = DUALTEX_FIXED(sTex0) - sBias0;
+      tEnd0 = DUALTEX_FIXED(tTex0) - tBias0;
+      sEnd1 = DUALTEX_FIXED(sTex1) - sBias1;
+      tEnd1 = DUALTEX_FIXED(tTex1) - tBias1;
       ds0 = sEnd0 - sFix0;  dt0 = tEnd0 - tFix0;
       ds1 = sEnd1 - sFix1;  dt1 = tEnd1 - tFix1;
       if (n == (1u << runShift)) {
@@ -2386,6 +2395,7 @@ dualtex_world_span( GLcontext *ctx, const struct sw_span *span,
       sFix1 = sEnd1;  tFix1 = tEnd1;
    }
 #undef DUALTEX_DIVIDE
+#undef DUALTEX_FIXED
 }
 
 
@@ -2441,15 +2451,24 @@ dualtex_world_triangle( GLcontext *ctx, const SWvertex *v0,
 
 #define SETUP_CODE							\
    const struct dualtex_info *info = &SWRAST_CONTEXT(ctx)->DualTex;	\
+   GLfloat qStep16 = 0.0F;						\
+   fi_type error;							\
    span.alpha = ChanToFixed(v2->color[ACOMP]);
 
+/* once the gradients are known; error ~ n * n * |qStep| / (4 * q), n = 16 */
+#define DUALTEX_GRADIENTS						\
+   qStep16 = nova_scale(dtdx[4], PERSP_SUBDIV_SHIFT);			\
+   error.f = FABSF(qStep16) * ((GLfloat) PERSP_SUBDIV * PERSP_MAX_ERROR_K);
+
 #define RENDER_SPAN( span )						\
-   dualtex_world_span(ctx, &span, info, dtLeft, dtdx, dtdy);
+   dualtex_world_span(ctx, &span, info, qStep16, error.i,		\
+                      dtLeft, dtdx, dtdy);
 
 #include "s_tritemp.h"
 }
 
 #undef DUALTEX_VERTEX
+#undef DUALTEX_GRADIENTS
 #undef DUALTEX_RGB24
 #undef DUALTEX_LIGHT_GREY
 #undef DUALTEX_IMAX

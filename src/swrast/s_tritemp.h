@@ -45,6 +45,7 @@
  *    INTERP_MULTITEX - if defined, interpolate N units of STRQ texcoords
  *    INTERP_DUALTEX  - NOVA: if defined, interpolate the five values that
  *                      DUALTEX_VERTEX(array, vertex) works out for a vertex
+ *                      (DUALTEX_GRADIENTS follows their gradients)
  *                      (see dualtex_world_triangle()).  Only with INTERP_Z
  *                      and none of the others; no PIXEL_ADDRESS either.
  *    INTERP_FLOAT_RGBA - if defined, interpolate RGBA with floating point
@@ -641,6 +642,7 @@
          }
          DT_GRAD(0) DT_GRAD(1) DT_GRAD(2) DT_GRAD(3) DT_GRAD(4)
 #undef DT_GRAD
+         DUALTEX_GRADIENTS
       }
 #endif
 #ifdef INTERP_MULTITEX
@@ -1074,8 +1076,8 @@
                {
                   const GLfloat *dtLow = (vLower == vMin) ? dtMin : dtMid;
 #define DT_LEFT(I)							\
-                  dtLeft[I] = dtLow[I] + (dtdx[I] * adjx + dtdy[I] * adjy)\
-                                         * (1.0F/FIXED_SCALE);		\
+                  dtLeft[I] = dtLow[I]					\
+                     + nova_scale(dtdx[I] * adjx + dtdy[I] * adjy, -FIXED_SHIFT);\
                   dtSteps[0][I] = dtdy[I] + dxOuter * dtdx[I];
                   DT_LEFT(0) DT_LEFT(1) DT_LEFT(2) DT_LEFT(3) DT_LEFT(4)
 #undef DT_LEFT

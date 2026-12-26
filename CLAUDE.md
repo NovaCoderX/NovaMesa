@@ -586,8 +586,59 @@ after it (-31%), against 23 and 13 with the FPU. The machine's 100 ms is half
 the model's 210, so the model charges these calls about twice what they cost;
 it is still the only build of it anywhere near the measured time.
 
+## Ninth round: software float (done)
+
+With the owner's flags as they are, two things (see the section above for why):
+
+**`src/amiga/softfloat.c`** has the compiler's float routines (`__mulsf3`,
+`__addsf3`, the compares, the conversions) in integer code: one call, one
+return, no branch in the usual case that Emu68 guesses wrong, and nothing a
+68020 to 68060 does not have in hardware. A program that links NovaMesa before
+`-lm` gets them for all of its code, FitzQuake's own included; that is where
+the library already stands in the link line. With `-mhard-float` the file is
+empty. Bit for bit what the FPU gives: `test/hostbench/sftest.c` compares
+every routine with the PC's floats, 485 million results without a difference.
+Run it after any change there. They would serve the owner's other ports as
+they are; the file needs nothing of Mesa's.
+
+**Conversions on the float's bits** (`mmath.h`: `nova_round_scaled()`,
+`nova_floor_fixed()`, `nova_scale()`). `FloatToFixed` was four float
+operations and is now a shift of the mantissa in line; `IROUND`, `IFLOOR`,
+`ICEIL` and `FixedToFloat` likewise. `dualtex_world_span()` takes its texture
+coordinates to fixed point that way, takes the whole repeats off as integers,
+and `dualtex_run_shift()` has its error bound worked out per triangle.
+
+Modelled as a software float build, demo1 frames 60 to 62: 340 ms a frame
+before the eighth round, 262 after it, 197 with `softfloat.c`, 136 with the
+conversions. demo1 frames 300 to 305: 210, 146 and, with both, 67.
+
+Not quite identical this time: coordinates are rounded down where the cast
+used to round towards zero, 1/2048 of a texel for a negative one. With the
+old rounding put back `btest.sh` finds no difference, so that is all of it.
+In 40 images of FitzQuake's demo2 and demo3 it changes 0.003% of the pixels.
+
+Checked with the owner's compiler too: `bench` built with
+`m68k-amigaos-gcc 13.3 -m68060 -noixemul`, NovaMesa as a library, run under
+vamos (`pip install amitools greenlet machine68k`), old and new: the same
+checksums in all 30 configurations, and the same as on a PC. The toolchain is
+the release `toolchain-gcc13.3-20261220` of NovaCoderX/DOSBox. (`-m68060` must
+stay off the *link* line, as it is in the owner's makefiles: with it that
+toolchain links maths functions that return in fp0 to code that looks in d0,
+and `sqrt(2)` is 0.)
+
+What is left is still mostly float: about 470,000 multiplies and 400,000 adds
+a frame, `__mulsf3` 27% of the frame, `__addsf3` and `__subsf3` 24%.
+
 ## Ideas not done yet
 
+- **Fewer float operations**, which is where the time of a software float
+  build is (ninth round). In order of promise: `dualtex_world_span()` in fixed
+  point altogether (its five values, the perspective divide and the mip level
+  are still floats, some 20 operations a run of 16 pixels); the same for
+  `affine_mip_textured_triangle` (alias models), which also has unit 0's
+  gradients worked out per small triangle; `transform_points3_general` and the
+  clip test. After that `__mulsf3` and `__addsf3` in assembler: gcc's take 75
+  and 60 instructions.
 - **Direct blended lines and points in the driver.** Flat blended triangles
   are done (fifth round). Blended lines and points, and smooth shaded blended
   triangles, still go through swrast's generic functions and span pipeline
