@@ -39,7 +39,7 @@ extern const char *_mesa_triFuncName;
 #endif
 
 static int W = 640, H = 480;
-static GLuint tex_world[4], tex_lm;
+static GLuint tex_world[4], tex_lm, tex_mask;
 static AMesaContext *actx;
 
 static double now(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return ts.tv_sec + ts.tv_nsec*1e-9; }
@@ -76,6 +76,22 @@ static void make_textures(int minf, int magf)
 	}
 	glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+}
+
+// an RGBA mask for GL_DECAL: Quake's sky and the fullbright parts of its models
+static void make_mask(int minf, int magf)
+{
+	static unsigned char img[64*64*4]; int x, y, lvl, w;
+	for (y = 0; y < 64; y++) for (x = 0; x < 64; x++) {
+		unsigned char *p = img + (y*64+x)*4;
+		p[0] = 255 - x*3; p[1] = y*4; p[2] = (x*y) & 255; p[3] = ((x ^ y) & 8) ? 255 : ((x + y) & 16) ? 128 : 0;
+	}
+	glBindTexture(GL_TEXTURE_2D, tex_mask);
+	glTexImage2D(GL_TEXTURE_2D, 0, 4, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
+	for (lvl = 1, w = 32; w >= 1; lvl++, w >>= 1)
+		glTexImage2D(GL_TEXTURE_2D, lvl, 4, w, w, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
+	glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, magf);
+	glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, minf);
 }
 
 // --- geometry: a corridor of <=128-unit quads, like BSP faces -------------
@@ -122,7 +138,7 @@ static void build_scene(void)
 	}
 }
 
-static void draw_mtex(void)
+static void draw_mtex(int colours)
 {
 	int i, j, cur = -1;
 	for (i = 0; i < nquads; i++) {
@@ -134,7 +150,8 @@ static void draw_mtex(void)
 		glBegin(GL_POLYGON);
 		for (j = 0; j < 4; j++) {
 			glMultiTexCoord2fARB(GL_TEXTURE0_ARB, q->v[j][3], q->v[j][4]);
-			glMultiTexCoord2fARB(GL_TEXTURE1_ARB, q->v[j][5], q->v[j][6]);
+			glMultiTexCoord2fARB(GL_TEXTURE1_ARB, q->v[j][5] * (colours ? 16 : 1), q->v[j][6] * (colours ? 16 : 1));
+			if (colours) glColor4ub(60 + ((i*37 + j*90) & 127), 255 - ((i*11 + j*50) & 127), 40 + j*70, 255);
 			glVertex3fv(q->v[j]);
 		}
 		glEnd();
@@ -156,9 +173,10 @@ static void draw_tex(int lm)
 	}
 }
 
-enum { M_MTEX_COMBINE, M_MTEX_MODULATE, M_2PASS_OVERBRIGHT, M_2PASS_MODULATE, M_TEXONLY };
+enum { M_MTEX_COMBINE, M_MTEX_MODULATE, M_2PASS_OVERBRIGHT, M_2PASS_MODULATE, M_TEXONLY, M_DECAL, M_DECAL_LIT, M_LIT, M_COUNT };
 static const char *mode_names[] = { "mtex+combine x2 (default)", "mtex+modulate (gl_overbright 0)",
-	"2-pass blend DST*SRC*2 (-nomtex)", "2-pass blend ZERO,SRC (-nomtex, overbright 0)", "texture only (r_fullbright)" };
+	"2-pass blend DST*SRC*2 (-nomtex)", "2-pass blend ZERO,SRC (-nomtex, overbright 0)", "texture only (r_fullbright)",
+	"mtex decal (sky)", "mtex decal over lit texture x2 (models)", "lit texture x2 (models)" };
 
 static const char *trinames[2];
 static void frame(int mode, float yaw)
@@ -180,7 +198,7 @@ static void frame(int mode, float yaw)
 		glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB_EXT, GL_PREVIOUS_EXT);
 		glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB_EXT, GL_TEXTURE);
 		glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE_EXT, 2.0f);
-		draw_mtex(); trinames[0] = TRINAME;
+		draw_mtex(0); trinames[0] = TRINAME;
 		glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE_EXT, 1.0f);
 		glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 		glDisable(GL_TEXTURE_2D); glActiveTextureARB(GL_TEXTURE0_ARB);
@@ -188,7 +206,7 @@ static void frame(int mode, float yaw)
 	case M_MTEX_MODULATE:
 		glActiveTextureARB(GL_TEXTURE1_ARB); glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, tex_lm);
 		glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-		draw_mtex(); trinames[0] = TRINAME;
+		draw_mtex(0); trinames[0] = TRINAME;
 		glDisable(GL_TEXTURE_2D); glActiveTextureARB(GL_TEXTURE0_ARB);
 		break;
 	case M_2PASS_OVERBRIGHT:
@@ -201,6 +219,27 @@ static void frame(int mode, float yaw)
 		break;
 	case M_TEXONLY:
 		draw_tex(0); trinames[0] = TRINAME;
+		break;
+	case M_DECAL:
+	case M_DECAL_LIT:
+	case M_LIT:
+		if (mode != M_DECAL) {
+			glShadeModel(GL_SMOOTH);
+			glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE_EXT);
+			glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB_EXT, GL_MODULATE);
+			glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB_EXT, GL_TEXTURE);
+			glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB_EXT, GL_PRIMARY_COLOR_EXT);
+			glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE_EXT, 2.0f);
+		}
+		glActiveTextureARB(GL_TEXTURE1_ARB); glBindTexture(GL_TEXTURE_2D, tex_mask);
+		if (mode != M_LIT) glEnable(GL_TEXTURE_2D);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_DECAL);
+		draw_mtex(1); trinames[0] = TRINAME;
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+		glDisable(GL_TEXTURE_2D); glActiveTextureARB(GL_TEXTURE0_ARB);
+		glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE_EXT, 1.0f);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+		glShadeModel(GL_FLAT); glColor4ub(255, 255, 255, 255);
 		break;
 	}
 	glFlush();
@@ -233,7 +272,7 @@ int main(int argc, char **argv)
 	glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
 	glDepthRange(0,1); glDepthFunc(getenv("LESS") ? GL_LESS : GL_LEQUAL);
 	if (getenv("LMSCALE")) lmscale = atof(getenv("LMSCALE"));
-	glGenTextures(4, tex_world); glGenTextures(1, &tex_lm);
+	glGenTextures(4, tex_world); glGenTextures(1, &tex_lm); glGenTextures(1, &tex_mask);
 	build_scene();
 	printf("%dx%d, %d quads, %d frames per config\n", W, H, nquads, frames);
 	printf("%-12s %-26s %-46s %9s  %s\n", "hint", "world filter", "mode", "ms/frame", "triangle func(s)");
@@ -245,7 +284,8 @@ int main(int argc, char **argv)
 		static const char *fn[] = { "NEAREST_MIPMAP_NEAREST(1)", "NEAREST(0)", "LINEAR(3)" };
 		glHint(GL_PERSPECTIVE_CORRECTION_HINT, hint ? GL_NICEST : GL_FASTEST);
 		make_textures(minf[filt], magf[filt]);
-		for (mode = 0; mode <= M_TEXONLY; mode++) {
+		make_mask(minf[filt], magf[filt]);
+		for (mode = 0; mode < M_COUNT; mode++) {
 			double t0, t1; char nm[256];
 			if (getenv("ONLY")) { int a,b,c; sscanf(getenv("ONLY"), "%d,%d,%d", &a,&b,&c); if (a!=hint||b!=filt||c!=mode) continue; }
 			glClearColor(0.15,0.15,0.15,0); glClear(GL_COLOR_BUFFER_BIT);

@@ -44,10 +44,8 @@
  *                         NOTE:  OpenGL STRQ = Mesa STUV (R was taken for red)
  *    INTERP_MULTITEX - if defined, interpolate N units of STRQ texcoords
  *    INTERP_DUALTEX  - NOVA: if defined, interpolate the five values that
- *                      DUALTEX_VERTEX(array, vertex) works out for a vertex
- *                      (DUALTEX_GRADIENTS follows their gradients)
- *                      (see dualtex_world_triangle()).  Only with INTERP_Z
- *                      and none of the others; no PIXEL_ADDRESS either.
+ *                      DUALTEX_VERTEX(array, vertex) works out for a vertex,
+ *                      integers below 2^28 (see dualtex_triangle())
  *    INTERP_FLOAT_RGBA - if defined, interpolate RGBA with floating point
  *    INTERP_FLOAT_SPEC - if defined, interpolate specular with floating point
  *
@@ -100,12 +98,14 @@
 {
    typedef struct {
         const SWvertex *v0, *v1;   /* Y(v0) < Y(v1) */
-        GLfloat dx;	/* X(v1) - X(v0) */
-        GLfloat dy;	/* Y(v1) - Y(v0) */
+        GLint idx;	/* X(v1) - X(v0), in 1/16 pixels (NOVA) */
+        GLint idy;	/* Y(v1) - Y(v0) */
+        GLfloat dx;	/* the same in pixels, only set if (floats) */
+        GLfloat dy;
         GLfixed fdxdy;	/* dx/dy in fixed-point */
         GLfixed fsx;	/* first sample point x coord */
         GLfixed fsy;
-        GLfloat adjy;	/* adjust from v[0]->fy to fsy, scaled */
+        GLfixed adjy;	/* adjust from v[0]->fy to fsy */
         GLint lines;	/* number of lines to be sampled on this edge */
         GLfixed fx0;	/* fixed pt X of lower endpoint */
    } EdgeT;
@@ -117,10 +117,42 @@
 #define FixedToDepth(F)  ((F) >> fixedToDepthShift)
 #endif
    EdgeT eMaj, eTop, eBot;
-   GLfloat oneOverArea;
+   /*
+    * NOVA: the set-up is in integers, see nova_fixed.h.  It used to be some 60
+    * to 110 float operations a triangle, each a library call in a software
+    * float build.  Depth, colours and integer texture coordinates get their
+    * gradients from "plane".  All triangle functions share this, which
+    * matters: drawing a surface again in another state (GL_LEQUAL) needs the
+    * very same depths.
+    *
+    * What is still interpolated as floats (texture coordinates for the general
+    * paths, fog, ...) has its set-up as before, from the variables below that
+    * are only set if (floats).
+    */
+   GLint iArea;            /* cross product of eMaj and eBot, in 1/256 pixels */
+   GLint areaExtra = 0;    /* ... divided by 2^(2 * areaExtra) to fit */
+   nova_plane plane;
+   GLfloat oneOverArea = 0.0F;
+#if defined(INTERP_TEX) || defined(INTERP_MULTITEX) || defined(INTERP_SPEC) || \
+    defined(INTERP_INDEX) || defined(INTERP_FLOAT_RGBA) || defined(INTERP_FLOAT_SPEC)
+#define TRI_FLOATS_ALWAYS 1
+   const GLboolean floats = GL_TRUE;
+#elif defined(INTERP_FOG)
+   const GLboolean floats = (GLboolean) (ctx->Fog.Enabled
+                                         || ctx->Visual.depthBits > 16);
+#elif defined(INTERP_Z)
+   const GLboolean floats = (GLboolean) (ctx->Visual.depthBits > 16);
+#else
+   const GLboolean floats = GL_FALSE;
+#endif
    const SWvertex *vMin, *vMid, *vMax;  /* Y(vMin)<=Y(vMid)<=Y(vMax) */
    float bf = SWRAST_CONTEXT(ctx)->_backface_sign;
    const GLint snapMask = ~((FIXED_ONE / (1 << SUB_PIXEL_BITS)) - 1); /* for x/y coord snapping */
+   /* NOVA: to the nearest 1/16 pixel.  Cutting to it, as this used to, moves
+    * everything 1/32 pixel left and down on average.  Measured against exact
+    * positions, a third of the wrong texels in Quake came from that.
+    */
+   const GLint snapHalf = (FIXED_ONE / (1 << SUB_PIXEL_BITS)) >> 1;
    GLfixed vMin_fx, vMin_fy, vMid_fx, vMid_fy, vMax_fx, vMax_fy;
 
    struct sw_span span;
@@ -160,9 +192,9 @@
     * And find the order of the 3 vertices along the Y axis.
     */
    {
-      const GLfixed fy0 = FloatToFixed(v0->win[1] - 0.5F) & snapMask;
-      const GLfixed fy1 = FloatToFixed(v1->win[1] - 0.5F) & snapMask;
-      const GLfixed fy2 = FloatToFixed(v2->win[1] - 0.5F) & snapMask;
+      const GLfixed fy0 = (FloatToFixed(v0->win[1]) - FIXED_HALF + snapHalf) & snapMask;
+      const GLfixed fy1 = (FloatToFixed(v1->win[1]) - FIXED_HALF + snapHalf) & snapMask;
+      const GLfixed fy2 = (FloatToFixed(v2->win[1]) - FIXED_HALF + snapHalf) & snapMask;
 
       if (fy0 <= fy1) {
          if (fy1 <= fy2) {
@@ -203,9 +235,9 @@
       }
 
       /* fixed point X coords */
-      vMin_fx = FloatToFixed(vMin->win[0] + 0.5F) & snapMask;
-      vMid_fx = FloatToFixed(vMid->win[0] + 0.5F) & snapMask;
-      vMax_fx = FloatToFixed(vMax->win[0] + 0.5F) & snapMask;
+      vMin_fx = (FloatToFixed(vMin->win[0]) + FIXED_HALF + snapHalf) & snapMask;
+      vMid_fx = (FloatToFixed(vMid->win[0]) + FIXED_HALF + snapHalf) & snapMask;
+      vMax_fx = (FloatToFixed(vMax->win[0]) + FIXED_HALF + snapHalf) & snapMask;
    }
 
    /* vertex/edge relationship */
@@ -214,25 +246,30 @@
    eBot.v0 = vMin;   eBot.v1 = vMid;
 
    /* compute deltas for each edge:  vertex[upper] - vertex[lower] */
-   eMaj.dx = FixedToFloat(vMax_fx - vMin_fx);
-   eMaj.dy = FixedToFloat(vMax_fy - vMin_fy);
-   eTop.dx = FixedToFloat(vMax_fx - vMid_fx);
-   eTop.dy = FixedToFloat(vMax_fy - vMid_fy);
-   eBot.dx = FixedToFloat(vMid_fx - vMin_fx);
-   eBot.dy = FixedToFloat(vMid_fy - vMin_fy);
+   eMaj.idx = (vMax_fx - vMin_fx) >> (FIXED_SHIFT - SUB_PIXEL_BITS);
+   eMaj.idy = (vMax_fy - vMin_fy) >> (FIXED_SHIFT - SUB_PIXEL_BITS);
+   eTop.idx = (vMax_fx - vMid_fx) >> (FIXED_SHIFT - SUB_PIXEL_BITS);
+   eTop.idy = (vMax_fy - vMid_fy) >> (FIXED_SHIFT - SUB_PIXEL_BITS);
+   eBot.idx = (vMid_fx - vMin_fx) >> (FIXED_SHIFT - SUB_PIXEL_BITS);
+   eBot.idy = (vMid_fy - vMin_fy) >> (FIXED_SHIFT - SUB_PIXEL_BITS);
 
-   /* compute area, oneOverArea and perform backface culling */
+   /* compute area and perform backface culling */
    {
-      const GLfloat area = eMaj.dx * eBot.dy - eBot.dx * eMaj.dy;
+      const GLuint big = (GLuint) ((eMaj.idx ^ (eMaj.idx >> 31)) | eMaj.idy
+                                   | (eBot.idx ^ (eBot.idx >> 31)) | eBot.idy);
+      fi_type sign;
 
-      /* Do backface culling */
-      if (area * bf < 0.0)
+      while (NOVA_RARELY((big >> areaExtra) > 0x7fff))   /* 2048 pixels */
+         areaExtra++;
+      iArea = (eMaj.idx >> areaExtra) * (eBot.idy >> areaExtra)
+            - (eBot.idx >> areaExtra) * (eMaj.idy >> areaExtra);
+      if (iArea == 0)
          return;
 
-      if (IS_INF_OR_NAN(area) || area == 0.0F)
+      /* cull if area * bf < 0 */
+      sign.f = bf;
+      if ((sign.i << 1) != 0 && (sign.i ^ iArea) < 0)
          return;
-
-      oneOverArea = 1.0F / area;
    }
 
 #ifndef DO_OCCLUSION_TEST
@@ -245,11 +282,10 @@
       eMaj.fsy = FixedCeil(vMin_fy);
       eMaj.lines = FixedToInt(FixedCeil(vMax_fy - eMaj.fsy));
       if (eMaj.lines > 0) {
-         GLfloat dxdy = eMaj.dx / eMaj.dy;
-         eMaj.fdxdy = SignedFloatToFixed(dxdy);
-         eMaj.adjy = (GLfloat) (eMaj.fsy - vMin_fy);  /* SCALED! */
+         eMaj.adjy = eMaj.fsy - vMin_fy;
          eMaj.fx0 = vMin_fx;
-         eMaj.fsx = eMaj.fx0 + (GLfixed) (eMaj.adjy * dxdy);
+         nova_edge(eMaj.idx, eMaj.idy, eMaj.adjy, &eMaj.fdxdy, &eMaj.fsx);
+         eMaj.fsx += eMaj.fx0;
       }
       else {
          return;  /*CULLED*/
@@ -258,21 +294,19 @@
       eTop.fsy = FixedCeil(vMid_fy);
       eTop.lines = FixedToInt(FixedCeil(vMax_fy - eTop.fsy));
       if (eTop.lines > 0) {
-         GLfloat dxdy = eTop.dx / eTop.dy;
-         eTop.fdxdy = SignedFloatToFixed(dxdy);
-         eTop.adjy = (GLfloat) (eTop.fsy - vMid_fy); /* SCALED! */
+         eTop.adjy = eTop.fsy - vMid_fy;
          eTop.fx0 = vMid_fx;
-         eTop.fsx = eTop.fx0 + (GLfixed) (eTop.adjy * dxdy);
+         nova_edge(eTop.idx, eTop.idy, eTop.adjy, &eTop.fdxdy, &eTop.fsx);
+         eTop.fsx += eTop.fx0;
       }
 
       eBot.fsy = FixedCeil(vMin_fy);
       eBot.lines = FixedToInt(FixedCeil(vMid_fy - eBot.fsy));
       if (eBot.lines > 0) {
-         GLfloat dxdy = eBot.dx / eBot.dy;
-         eBot.fdxdy = SignedFloatToFixed(dxdy);
-         eBot.adjy = (GLfloat) (eBot.fsy - vMin_fy);  /* SCALED! */
+         eBot.adjy = eBot.fsy - vMin_fy;
          eBot.fx0 = vMin_fx;
-         eBot.fsx = eBot.fx0 + (GLfixed) (eBot.adjy * dxdy);
+         nova_edge(eBot.idx, eBot.idy, eBot.adjy, &eBot.fdxdy, &eBot.fsx);
+         eBot.fsx += eBot.fx0;
       }
    }
 
@@ -313,17 +347,23 @@
    {
       GLint scan_from_left_to_right;  /* true if scanning left-to-right */
 #ifdef INTERP_Z
-      GLfloat dzdx, dzdy;
+      GLfloat dzdx = 0.0F, dzdy = 0.0F;      /* depth buffers over 16 bits */
+      GLint izMin = 0, izMid = 0;            /* 16 bits and less: fixed point */
+      GLint izdx = 0, izdy = 0;              /* ... with 4 bits more */
 #endif
 #ifdef INTERP_FOG
       GLfloat dfogdy;
 #endif
-#if defined(INTERP_RGB) || defined(INTERP_FLOAT_RGBA)
+#if defined(INTERP_RGB)
+      GLfixed drdy, dgdy, dbdy;     /* the d?/dx are span.redStep etc. */
+#endif
+#if defined(INTERP_ALPHA)
+      GLfixed dady;
+#endif
+#if defined(INTERP_FLOAT_RGBA)
       GLfloat drdx, drdy;
       GLfloat dgdx, dgdy;
       GLfloat dbdx, dbdy;
-#endif
-#if defined(INTERP_ALPHA) || defined(INTERP_FLOAT_RGBA)
       GLfloat dadx, dady;
 #endif
 #if defined(INTERP_SPEC) || defined(INTERP_FLOAT_SPEC)
@@ -335,8 +375,9 @@
       GLfloat didx, didy;
 #endif
 #ifdef INTERP_INT_TEX
-      GLfloat dsdx, dsdy;
-      GLfloat dtdx, dtdy;
+      GLint dsdx, dsdy;             /* fixed point with 4 bits more */
+      GLint dtdx, dtdy;
+      GLfixed isMin, isMid, itMin, itMid;
 #endif
 #ifdef INTERP_TEX
       GLfloat dsdx, dsdy;
@@ -345,8 +386,8 @@
       GLfloat dvdx, dvdy;
 #endif
 #ifdef INTERP_DUALTEX
-      GLfloat dtdx[5], dtdy[5];         /* s0, t0, s1, t1, q */
-      GLfloat dtMin[5], dtMid[5];
+      GLint dtdx[5], dtdy[5];           /* s0, t0, s1, t1, q */
+      GLint dtMin[5], dtMid[5];
 #endif
 #ifdef INTERP_MULTITEX
       GLfloat dsdx[MAX_TEXTURE_UNITS], dsdy[MAX_TEXTURE_UNITS];
@@ -362,13 +403,33 @@
       SETUP_CODE
 #endif
 
-      scan_from_left_to_right = (oneOverArea < 0.0F);
+      scan_from_left_to_right = (iArea < 0);
 
+      nova_plane_setup(&plane, eMaj.idx, eMaj.idy, eBot.idx, eBot.idy,
+                       iArea, areaExtra);
+      (void) plane;
+      eMaj.dx = eMaj.dy = eBot.dx = eBot.dy = 0.0F;
+      if (floats) {
+         eMaj.dx = nova_scale((GLfloat) eMaj.idx, -SUB_PIXEL_BITS);
+         eMaj.dy = nova_scale((GLfloat) eMaj.idy, -SUB_PIXEL_BITS);
+         eBot.dx = nova_scale((GLfloat) eBot.idx, -SUB_PIXEL_BITS);
+         eBot.dy = nova_scale((GLfloat) eBot.idy, -SUB_PIXEL_BITS);
+         oneOverArea = 1.0F / nova_scale((GLfloat) iArea, 2 * areaExtra
+                                                      - 2 * SUB_PIXEL_BITS);
+      }
 
       /* compute d?/dx and d?/dy derivatives */
 #ifdef INTERP_Z
       span.interpMask |= SPAN_Z;
-      {
+      if (depthBits <= 16) {
+         const GLint izMax = nova_round_scaled(vMax->win[2], FIXED_SHIFT);
+         izMin = nova_round_scaled(vMin->win[2], FIXED_SHIFT);
+         izMid = nova_round_scaled(vMid->win[2], FIXED_SHIFT);
+         /* too steep, probably a sliver triangle: 0 */
+         nova_gradient(&plane, izMax - izMin, izMid - izMin, 4, &izdx, &izdy);
+         span.zStep = (izdx + 8) >> 4;
+      }
+      else {
          GLfloat eMaj_dz, eBot_dz;
          eMaj_dz = vMax->win[2] - vMin->win[2];
          eBot_dz = vMid->win[2] - vMin->win[2];
@@ -381,15 +442,13 @@
          else {
             dzdy = oneOverArea * (eMaj.dx * eBot_dz - eMaj_dz * eBot.dx);
          }
-         if (depthBits <= 16)
-            span.zStep = SignedFloatToFixed(dzdx);
-         else
-            span.zStep = (GLint) dzdx;
+         span.zStep = (GLint) dzdx;
       }
 #endif
 #ifdef INTERP_FOG
       span.interpMask |= SPAN_FOG;
-      {
+      span.fogStep = dfogdy = 0.0F;
+      if (ctx->Fog.Enabled) {
          const GLfloat eMaj_dfog = vMax->fog - vMin->fog;
          const GLfloat eBot_dfog = vMid->fog - vMin->fog;
          span.fogStep = oneOverArea * (eMaj_dfog * eBot.dy - eMaj.dy * eBot_dfog);
@@ -399,54 +458,34 @@
 #ifdef INTERP_RGB
       span.interpMask |= SPAN_RGBA;
       if (smoothRGBA) {
-         GLfloat eMaj_dr, eBot_dr;
-         GLfloat eMaj_dg, eBot_dg;
-         GLfloat eMaj_db, eBot_db;
+#if CHAN_BITS == 8
+#define TRI_COLOR(C, STEP, DY)						\
+         nova_gradient8(&plane,						\
+                        (GLint) vMax->color[C] - (GLint) vMin->color[C],\
+                        (GLint) vMid->color[C] - (GLint) vMin->color[C],\
+                        &STEP, &DY);
+#else
+#define TRI_COLOR(C, STEP, DY)						\
+         nova_gradient(&plane,						\
+                       ChanToFixed(vMax->color[C]) - ChanToFixed(vMin->color[C]),\
+                       ChanToFixed(vMid->color[C]) - ChanToFixed(vMin->color[C]),\
+                       0, &STEP, &DY);
+#endif
+         TRI_COLOR(RCOMP, span.redStep, drdy)
+         TRI_COLOR(GCOMP, span.greenStep, dgdy)
+         TRI_COLOR(BCOMP, span.blueStep, dbdy)
 #  ifdef INTERP_ALPHA
-         GLfloat eMaj_da, eBot_da;
+         TRI_COLOR(ACOMP, span.alphaStep, dady)
 #  endif
-         eMaj_dr = (GLfloat) ((GLint) vMax->color[RCOMP] - 
-			      (GLint) vMin->color[RCOMP]);
-         eBot_dr = (GLfloat) ((GLint) vMid->color[RCOMP] - 
-			      (GLint) vMin->color[RCOMP]);
-         drdx = oneOverArea * (eMaj_dr * eBot.dy - eMaj.dy * eBot_dr);
-         span.redStep = SignedFloatToFixed(drdx);
-         drdy = oneOverArea * (eMaj.dx * eBot_dr - eMaj_dr * eBot.dx);
-         eMaj_dg = (GLfloat) ((GLint) vMax->color[GCOMP] - 
-			      (GLint) vMin->color[GCOMP]);
-         eBot_dg = (GLfloat) ((GLint) vMid->color[GCOMP] - 
-			      (GLint) vMin->color[GCOMP]);
-         dgdx = oneOverArea * (eMaj_dg * eBot.dy - eMaj.dy * eBot_dg);
-         span.greenStep = SignedFloatToFixed(dgdx);
-         dgdy = oneOverArea * (eMaj.dx * eBot_dg - eMaj_dg * eBot.dx);
-         eMaj_db = (GLfloat) ((GLint) vMax->color[BCOMP] - 
-			      (GLint) vMin->color[BCOMP]);
-         eBot_db = (GLfloat) ((GLint) vMid->color[BCOMP] - 
-			      (GLint) vMin->color[BCOMP]);
-         dbdx = oneOverArea * (eMaj_db * eBot.dy - eMaj.dy * eBot_db);
-         span.blueStep = SignedFloatToFixed(dbdx);
-         dbdy = oneOverArea * (eMaj.dx * eBot_db - eMaj_db * eBot.dx);
-#  ifdef INTERP_ALPHA
-         eMaj_da = (GLfloat) ((GLint) vMax->color[ACOMP] - 
-			      (GLint) vMin->color[ACOMP]);
-         eBot_da = (GLfloat) ((GLint) vMid->color[ACOMP] - 
-			      (GLint) vMin->color[ACOMP]);
-         dadx = oneOverArea * (eMaj_da * eBot.dy - eMaj.dy * eBot_da);
-         span.alphaStep = SignedFloatToFixed(dadx);
-         dady = oneOverArea * (eMaj.dx * eBot_da - eMaj_da * eBot.dx);
-#  endif
+#undef TRI_COLOR
       }
       else {
          span.interpMask |= SPAN_FLAT;
-         drdx = drdy = 0.0F;
-         dgdx = dgdy = 0.0F;
-         dbdx = dbdy = 0.0F;
-         span.redStep = 0;
-         span.greenStep = 0;
-         span.blueStep = 0;
+         span.redStep = drdy = 0;
+         span.greenStep = dgdy = 0;
+         span.blueStep = dbdy = 0;
 #  ifdef INTERP_ALPHA
-         dadx = dady = 0.0F;
-         span.alphaStep = 0;
+         span.alphaStep = dady = 0;
 #  endif
       }
 #endif
@@ -569,22 +608,18 @@
 #ifdef INTERP_INT_TEX
       span.interpMask |= SPAN_INT_TEXTURE;
       {
-         GLfloat eMaj_ds, eBot_ds;
-         eMaj_ds = (vMax->texcoord[0][0] - vMin->texcoord[0][0]) * S_SCALE;
-         eBot_ds = (vMid->texcoord[0][0] - vMin->texcoord[0][0]) * S_SCALE;
-         dsdx = oneOverArea * (eMaj_ds * eBot.dy - eMaj.dy * eBot_ds);
-         span.intTexStep[0] = SignedFloatToFixed(dsdx);
-         dsdy = oneOverArea * (eMaj.dx * eBot_ds - eMaj_ds * eBot.dx);
+         /* S_LOG2 and T_LOG2: the texture's size, as a power of two */
+         const GLfixed isMax = nova_round_scaled(vMax->texcoord[0][0], FIXED_SHIFT + S_LOG2);
+         const GLfixed itMax = nova_round_scaled(vMax->texcoord[0][1], FIXED_SHIFT + T_LOG2);
+         isMin = nova_round_scaled(vMin->texcoord[0][0], FIXED_SHIFT + S_LOG2);
+         itMin = nova_round_scaled(vMin->texcoord[0][1], FIXED_SHIFT + T_LOG2);
+         isMid = nova_round_scaled(vMid->texcoord[0][0], FIXED_SHIFT + S_LOG2);
+         itMid = nova_round_scaled(vMid->texcoord[0][1], FIXED_SHIFT + T_LOG2);
+         nova_gradient(&plane, isMax - isMin, isMid - isMin, 4, &dsdx, &dsdy);
+         nova_gradient(&plane, itMax - itMin, itMid - itMin, 4, &dtdx, &dtdy);
+         span.intTexStep[0] = (dsdx + 8) >> 4;
+         span.intTexStep[1] = (dtdx + 8) >> 4;
       }
-      {
-         GLfloat eMaj_dt, eBot_dt;
-         eMaj_dt = (vMax->texcoord[0][1] - vMin->texcoord[0][1]) * T_SCALE;
-         eBot_dt = (vMid->texcoord[0][1] - vMin->texcoord[0][1]) * T_SCALE;
-         dtdx = oneOverArea * (eMaj_dt * eBot.dy - eMaj.dy * eBot_dt);
-         span.intTexStep[1] = SignedFloatToFixed(dtdx);
-         dtdy = oneOverArea * (eMaj.dx * eBot_dt - eMaj_dt * eBot.dx);
-      }
-
 #endif
 #ifdef INTERP_TEX
       span.interpMask |= SPAN_TEXTURE;
@@ -629,20 +664,15 @@
 #ifdef INTERP_DUALTEX
       span.interpMask |= SPAN_TEXTURE;
       {
-         GLfloat dtMax[5];
+         GLint dtMax[5];
          DUALTEX_VERTEX(dtMax, vMax)
          DUALTEX_VERTEX(dtMin, vMin)
          DUALTEX_VERTEX(dtMid, vMid)
 #define DT_GRAD(I)							\
-         {								\
-            const GLfloat eMaj_d = dtMax[I] - dtMin[I];		\
-            const GLfloat eBot_d = dtMid[I] - dtMin[I];		\
-            dtdx[I] = oneOverArea * (eMaj_d * eBot.dy - eMaj.dy * eBot_d);\
-            dtdy[I] = oneOverArea * (eMaj.dx * eBot_d - eMaj_d * eBot.dx);\
-         }
+         nova_gradient(&plane, dtMax[I] - dtMin[I], dtMid[I] - dtMin[I], 0,\
+                       &dtdx[I], &dtdy[I]);
          DT_GRAD(0) DT_GRAD(1) DT_GRAD(2) DT_GRAD(3) DT_GRAD(4)
 #undef DT_GRAD
-         DUALTEX_GRADIENTS
       }
 #endif
 #ifdef INTERP_MULTITEX
@@ -752,9 +782,10 @@
          GLfixed fdxLeftEdge = 0, fdxRightEdge = 0;
          GLfixed fdxOuter;
          int idxOuter;
-         float dxOuter;
+float dxOuter = 0.0F;
          GLfixed fError = 0, fdError = 0;
          float adjx, adjy;
+         GLfixed iadjx, iadjy;
          GLfixed fy;
 #ifdef PIXEL_ADDRESS
          PIXEL_TYPE *pRow = NULL;
@@ -808,8 +839,8 @@
          GLfloat vLeft=0, dvOuter=0, dvInner;
 #endif
 #ifdef INTERP_DUALTEX
-         GLfloat dtLeft[5];
-         GLfloat dtSteps[2][5];   /* from line to line: outer, inner */
+         GLint dtLeft[5];
+         GLint dtSteps[2][5];   /* from line to line: outer, inner */
 #endif
 #ifdef INTERP_MULTITEX
          GLfloat sLeft[MAX_TEXTURE_UNITS];
@@ -874,14 +905,18 @@
                fdxOuter = FixedFloor(fdxLeftEdge - FIXED_EPSILON);
                fdError = fdxOuter - fdxLeftEdge + FIXED_ONE;
                idxOuter = FixedToInt(fdxOuter);
-               dxOuter = (float) idxOuter;
+               dxOuter = floats ? (float) idxOuter : 0.0F;
                (void) dxOuter;
 
                fy = eLeft->fsy;
                span.y = FixedToInt(fy);
 
-               adjx = (float)(fx - eLeft->fx0);  /* SCALED! */
-               adjy = eLeft->adjy;		 /* SCALED! */
+               iadjx = fx - eLeft->fx0;
+               iadjy = eLeft->adjy;
+               adjx = floats ? (float) iadjx : 0.0F;  /* SCALED! */
+               adjy = floats ? (float) iadjy : 0.0F;  /* SCALED! */
+               (void) iadjx;
+               (void) iadjy;
                (void) adjx;  /* silence compiler warnings */
                (void) adjy;  /* silence compiler warnings */
 
@@ -907,19 +942,16 @@
 
 #ifdef INTERP_Z
                {
-                  GLfloat z0 = vLower->win[2];
                   if (depthBits <= 16) {
                      /* interpolate fixed-pt values */
-                     GLfloat tmp = (z0 * FIXED_SCALE +
-                                    dzdx * adjx + dzdy * adjy) + FIXED_HALF;
-                     if (tmp < MAX_GLUINT / 2)
-                        fz = (GLfixed) tmp;
-                     else
-                        fz = MAX_GLUINT / 2;
-                     fdzOuter = SignedFloatToFixed(dzdy + dxOuter * dzdx);
+                     fz = ((vLower == vMin) ? izMin : izMid) + FIXED_HALF
+                        + nova_mul_fixed(span.zStep, iadjx)
+                        + nova_mul_fixed((izdy + 8) >> 4, iadjy);
+                     fdzOuter = (NOVA_OUTER(izdy, idxOuter, izdx) + 8) >> 4;
                   }
                   else {
                      /* interpolate depth values exactly */
+                     const GLfloat z0 = vLower->win[2];
                      fz = (GLint) (z0 + dzdx * FixedToFloat(adjx)
                                    + dzdy * FixedToFloat(adjy));
                      fdzOuter = (GLint) (dzdy + dxOuter * dzdx);
@@ -932,25 +964,31 @@
                }
 #endif
 #ifdef INTERP_FOG
-               fogLeft = vLower->fog + (span.fogStep * adjx + dfogdy * adjy)
-                                       * (1.0F/FIXED_SCALE);
-               dfogOuter = dfogdy + dxOuter * span.fogStep;
+               if (ctx->Fog.Enabled) {
+                  fogLeft = vLower->fog + (span.fogStep * adjx + dfogdy * adjy)
+                                          * (1.0F/FIXED_SCALE);
+                  dfogOuter = dfogdy + dxOuter * span.fogStep;
+               }
 #endif
 #ifdef INTERP_RGB
                if (smoothRGBA) {
-                  fr = (GLfixed) (ChanToFixed(vLower->color[RCOMP])
-                                   + drdx * adjx + drdy * adjy) + FIXED_HALF;
-                  fdrOuter = SignedFloatToFixed(drdy + dxOuter * drdx);
-                  fg = (GLfixed) (ChanToFixed(vLower->color[GCOMP])
-                                   + dgdx * adjx + dgdy * adjy) + FIXED_HALF;
-                  fdgOuter = SignedFloatToFixed(dgdy + dxOuter * dgdx);
-                  fb = (GLfixed) (ChanToFixed(vLower->color[BCOMP])
-                                    + dbdx * adjx + dbdy * adjy) + FIXED_HALF;
-                  fdbOuter = SignedFloatToFixed(dbdy + dxOuter * dbdx);
+                  fr = ChanToFixed(vLower->color[RCOMP]) + FIXED_HALF
+                     + nova_mul_fixed(span.redStep, iadjx)
+                     + nova_mul_fixed(drdy, iadjy);
+                  fdrOuter = NOVA_OUTER(drdy, idxOuter, span.redStep);
+                  fg = ChanToFixed(vLower->color[GCOMP]) + FIXED_HALF
+                     + nova_mul_fixed(span.greenStep, iadjx)
+                     + nova_mul_fixed(dgdy, iadjy);
+                  fdgOuter = NOVA_OUTER(dgdy, idxOuter, span.greenStep);
+                  fb = ChanToFixed(vLower->color[BCOMP]) + FIXED_HALF
+                     + nova_mul_fixed(span.blueStep, iadjx)
+                     + nova_mul_fixed(dbdy, iadjy);
+                  fdbOuter = NOVA_OUTER(dbdy, idxOuter, span.blueStep);
 #  ifdef INTERP_ALPHA
-                  fa = (GLfixed) (ChanToFixed(vLower->color[ACOMP])
-                                   + dadx * adjx + dady * adjy) + FIXED_HALF;
-                  fdaOuter = SignedFloatToFixed(dady + dxOuter * dadx);
+                  fa = ChanToFixed(vLower->color[ACOMP]) + FIXED_HALF
+                     + nova_mul_fixed(span.alphaStep, iadjx)
+                     + nova_mul_fixed(dady, iadjy);
+                  fdaOuter = NOVA_OUTER(dady, idxOuter, span.alphaStep);
 #  endif
                }
                else {
@@ -1038,16 +1076,15 @@
 #endif
 #ifdef INTERP_INT_TEX
                {
-                  GLfloat s0, t0;
-                  s0 = vLower->texcoord[0][0] * S_SCALE;
-                  fs = (GLfixed)(s0 * FIXED_SCALE + dsdx * adjx
-                                 + dsdy * adjy) + FIXED_HALF;
-                  fdsOuter = SignedFloatToFixed(dsdy + dxOuter * dsdx);
-
-                  t0 = vLower->texcoord[0][1] * T_SCALE;
-                  ft = (GLfixed)(t0 * FIXED_SCALE + dtdx * adjx
-                                 + dtdy * adjy) + FIXED_HALF;
-                  fdtOuter = SignedFloatToFixed(dtdy + dxOuter * dtdx);
+                  const GLboolean low = (GLboolean) (vLower == vMin);
+                  fs = (low ? isMin : isMid) + FIXED_HALF
+                     + ((nova_mul_fixed(dsdx, iadjx)
+                         + nova_mul_fixed(dsdy, iadjy)) >> 4);
+                  fdsOuter = (NOVA_OUTER(dsdy, idxOuter, dsdx) + 8) >> 4;
+                  ft = (low ? itMin : itMid) + FIXED_HALF
+                     + ((nova_mul_fixed(dtdx, iadjx)
+                         + nova_mul_fixed(dtdy, iadjy)) >> 4);
+                  fdtOuter = (NOVA_OUTER(dtdy, idxOuter, dtdx) + 8) >> 4;
                }
 #endif
 #ifdef INTERP_TEX
@@ -1074,11 +1111,12 @@
 #endif
 #ifdef INTERP_DUALTEX
                {
-                  const GLfloat *dtLow = (vLower == vMin) ? dtMin : dtMid;
+                  const GLint *dtLow = (vLower == vMin) ? dtMin : dtMid;
 #define DT_LEFT(I)							\
-                  dtLeft[I] = dtLow[I]					\
-                     + nova_scale(dtdx[I] * adjx + dtdy[I] * adjy, -FIXED_SHIFT);\
-                  dtSteps[0][I] = dtdy[I] + dxOuter * dtdx[I];
+                  dtLeft[I] = NOVA_OUTER(dtLow[I], 1,				\
+                                         NOVA_OUTER(nova_mul_fixed(dtdx[I], iadjx),\
+                                                    1, nova_mul_fixed(dtdy[I], iadjy)));\
+                  dtSteps[0][I] = NOVA_OUTER(dtdy[I], idxOuter, dtdx[I]);
                   DT_LEFT(0) DT_LEFT(1) DT_LEFT(2) DT_LEFT(3) DT_LEFT(4)
 #undef DT_LEFT
                }
@@ -1135,7 +1173,7 @@
             fdzInner = fdzOuter + span.zStep;
 #endif
 #ifdef INTERP_FOG
-            dfogInner = dfogOuter + span.fogStep;
+            dfogInner = floats ? dfogOuter + span.fogStep : 0.0F;
 #endif
 #if defined(INTERP_RGB) || defined(INTERP_FLOAT_RGBA)
             fdrInner = fdrOuter + span.redStep;
@@ -1326,20 +1364,52 @@
 
 
                fError += fdError;
-#ifdef INTERP_DUALTEX
+#ifndef TRI_FLOATS_ALWAYS
                {
-                  /* NOVA: outer or inner changes from line to line, which no
-                   * branch prediction gets right, so it is looked up
+                  /* NOVA: whether the step is the outer or the inner one, which
+                   * is one more pixel across, changes from line to line.  No
+                   * branch prediction gets that right, so it is a mask: -1 for
+                   * the inner step.
                    */
-                  const GLint in = (GLuint) fError >> 31;
-                  const GLfloat *dtStep = dtSteps[in];
-                  fError -= FIXED_ONE & (in - 1);
-                  fz += fdzOuter + (span.zStep & -in);
-                  dtLeft[0] += dtStep[0];
-                  dtLeft[1] += dtStep[1];
-                  dtLeft[2] += dtStep[2];
-                  dtLeft[3] += dtStep[3];
-                  dtLeft[4] += dtStep[4];
+                  const GLint in = fError >> 31;
+                  fError -= FIXED_ONE & ~in;
+#ifdef PIXEL_ADDRESS
+                  pRow = (PIXEL_TYPE *) ((GLubyte *) pRow + dPRowOuter
+                                         + (in & (GLint) sizeof(PIXEL_TYPE)));
+#endif
+#ifdef INTERP_Z
+#  ifdef DEPTH_TYPE
+                  zRow = (DEPTH_TYPE *) ((GLubyte *) zRow + dZRowOuter
+                                         + (in & (GLint) sizeof(DEPTH_TYPE)));
+#  endif
+                  fz += fdzOuter + (in & span.zStep);
+#endif
+#ifdef INTERP_FOG
+                  if (floats)
+                     fogLeft += in ? dfogInner : dfogOuter;
+#endif
+#ifdef INTERP_RGB
+                  fr += fdrOuter + (in & span.redStep);
+                  fg += fdgOuter + (in & span.greenStep);
+                  fb += fdbOuter + (in & span.blueStep);
+#endif
+#ifdef INTERP_ALPHA
+                  fa += fdaOuter + (in & span.alphaStep);
+#endif
+#ifdef INTERP_INT_TEX
+                  fs += fdsOuter + (in & span.intTexStep[0]);
+                  ft += fdtOuter + (in & span.intTexStep[1]);
+#endif
+#ifdef INTERP_DUALTEX
+                  {
+                     const GLint *dtStep = dtSteps[-in];
+                     dtLeft[0] += dtStep[0];
+                     dtLeft[1] += dtStep[1];
+                     dtLeft[2] += dtStep[2];
+                     dtLeft[3] += dtStep[3];
+                     dtLeft[4] += dtStep[4];
+                  }
+#endif
                }
 #else
                if (fError >= 0) {
@@ -1354,7 +1424,8 @@
                   fz += fdzOuter;
 #endif
 #ifdef INTERP_FOG
-                  fogLeft += dfogOuter;
+                  if (floats)
+                     fogLeft += dfogOuter;
 #endif
 #if defined(INTERP_RGB) || defined(INTERP_FLOAT_RGBA)
                   fr += fdrOuter;
@@ -1407,7 +1478,8 @@
                   fz += fdzInner;
 #endif
 #ifdef INTERP_FOG
-                  fogLeft += dfogInner;
+                  if (floats)
+                     fogLeft += dfogInner;
 #endif
 #if defined(INTERP_RGB) || defined(INTERP_FLOAT_RGBA)
                   fr += fdrInner;
@@ -1479,11 +1551,12 @@
 #undef INTERP_TEX
 #undef INTERP_MULTITEX
 #undef INTERP_DUALTEX
+#undef TRI_FLOATS_ALWAYS
 #undef INTERP_FLOAT_RGBA
 #undef INTERP_FLOAT_SPEC
 
-#undef S_SCALE
-#undef T_SCALE
+#undef S_LOG2
+#undef T_LOG2
 
 #undef FixedToDepth
 

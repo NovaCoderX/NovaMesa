@@ -357,8 +357,8 @@ NAME ( GLcontext *ctx, const SWvertex *vert )
       }
 #endif
 
-      span->array->x[count] = (GLint) vert->win[0];
-      span->array->y[count] = (GLint) vert->win[1];
+      span->array->x[count] = NOVA_PIXEL(vert->win[0]);
+      span->array->y[count] = NOVA_PIXEL(vert->win[1]);
       span->array->z[count] = (GLint) vert->win[2];
       span->end = count + 1;
    }}

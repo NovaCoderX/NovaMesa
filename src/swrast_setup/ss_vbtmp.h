@@ -53,6 +53,11 @@ static void TAG(emit)(GLcontext *ctx, GLuint start, GLuint end,
    const GLfloat tx = m[12];
    const GLfloat ty = m[13];
    const GLfloat tz = m[14];
+#ifdef NOVA_SOFT_FLOAT
+   const nova_num nsx = nova_unpack(sx), ntx = nova_unpack(tx);
+   const nova_num nsy = nova_unpack(sy), nty = nova_unpack(ty);
+   const nova_num nsz = nova_unpack(sz), ntz = nova_unpack(tz);
+#endif
    GLuint maxtex = 0;
 
    if (IND & TEX0) {
@@ -107,9 +112,15 @@ static void TAG(emit)(GLcontext *ctx, GLuint start, GLuint end,
 
    for (i=start; i < end; i++, v++) {
       if (VB->ClipMask[i] == 0) {
+#ifdef NOVA_SOFT_FLOAT
+	 v->win[0] = nova_madd(nsx, nova_unpack(proj[0]), ntx);	/* NOVA */
+	 v->win[1] = nova_madd(nsy, nova_unpack(proj[1]), nty);
+	 v->win[2] = nova_madd(nsz, nova_unpack(proj[2]), ntz);
+#else
 	 v->win[0] = sx * proj[0] + tx;
 	 v->win[1] = sy * proj[1] + ty;
 	 v->win[2] = sz * proj[2] + tz;
+#endif
 	 v->win[3] =      proj[3];
       }
       STRIDE_F(proj, proj_stride);

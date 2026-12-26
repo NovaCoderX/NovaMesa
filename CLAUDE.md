@@ -29,7 +29,9 @@ table: about five trips through Emu68's dispatcher for one operation. See
   integer instructions, so float work per span is expensive too, and count the
   compares and the int<->float conversions as well as the arithmetic. (This
   used to say that a float add costs about what an integer one does on Emu68.
-  That holds only for `-mhard-float`, which is not used.)
+  That holds only for `-mhard-float`, which is not used.) `src/nova_fixed.h`
+  has what is needed instead: products, reciprocals, gradients, sums of
+  products, all in line.
 - **C first, assembler only on evidence.** On Emu68 the 68k code is translated
   to ARM, and the 68k FPU has no SIMD, so hand-written 68k assembly rarely
   beats gcc -O2. Only consider it for one specific loop that a profile shows is
@@ -55,6 +57,8 @@ table: about five trips through Emu68's dispatcher for one operation. See
   `s_texture.c` the generic samplers and texture env; `s_blend.c` blending.
 - `src/tnl/`, `src/math/`, `src/array_cache/`, `src/swrast_setup/` — vertex
   pipeline: immediate mode, transform, clip, and building rasteriser vertices.
+- `src/nova_fixed.h`, `src/mmath.h` — integer replacements for float
+  arithmetic; `src/amiga/softfloat.c` — the compiler's float routines.
 - `test/hostbench/` — host/qemu benchmark, see below.
 - `test/emu68model/` — Musashi with a model of Emu68's JIT: runs the m68k
   builds of the benchmarks and of FitzQuake and counts instructions and
@@ -72,7 +76,7 @@ whenever relevant state changes. Roughly, fastest to slowest:
 | `affine_textured_triangle` | one RGB/RGBA texture, min filter == mag filter, `GL_FASTEST` | integer, no perspective correction |
 | `persp_textured_triangle` | as above with `GL_NICEST`, or filter is `*_MIPMAP_NEAREST` | integer, perspective divide every 16 pixels |
 | `dualtex_world_triangle` (NOVA) | the plainest case of the next row, see the eighth round | integer, one divide every 16 pixels for both units, straight into the back buffer |
-| `dualtex_triangle` (NOVA) | exactly units 0 and 1, see below | integer, divide every 16 pixels; a magnified bilinear unit 1 is stepped, not filtered per pixel |
+| `dualtex_triangle` (NOVA) | exactly units 0 and 1, q = 1, see below | integer, divide every 16 pixels; a magnified bilinear unit 1 is stepped, not filtered per pixel |
 | `general_textured_triangle`, `multitextured_triangle` | everything else | float per pixel, texels via function pointers |
 
 Conditions shared by the single-texture fast paths: unit 0 only, 2D,
@@ -164,6 +168,8 @@ Use it this way:
 - `build.sh` deletes each object before compiling it, so a source file that
   fails to compile fails the link. (It used to link the previous object and
   report success.)
+- Not everything can be byte-identical any more; `cmpdir.py <dir> <dir>` says how
+  much two sets of images differ and whether there are gaps between triangles.
 - The m68k build is big-endian and is the check that pixel packing and
   float-bit tricks are correct. Dump PPMs before and after a change and diff
   them. Behaviour-neutral changes should be byte-identical.
@@ -567,7 +573,7 @@ said 28 to 44. The reason, as far as can be told off the machine:
 
 | | what runs | dispatches |
 |---|---|---|
-| `+ - * /` (`___addsf3` ...) | stub, `jsr` into `mathieeesingbas.library`'s jump jump table, `jmp`, the library's function, two returns | 5 |
+| `+ - * /` (`___addsf3` ...) | stub, `jsr` into `mathieeesingbas.library`'s jump table, `jmp`, the library's function, two returns | 5 |
 | `<` `>=` ... (`___gesf2` ...) | an integer compare, `>` and `>=` through a second call, several branches | 2-8 |
 | int to float (`___floatsisf`) | through double: `___floatsidf`, `___truncdfsf2` | 6 and more |
 | float to int (`___fixsfsi`) | through double too | 6 and more |
@@ -626,19 +632,94 @@ stay off the *link* line, as it is in the owner's makefiles: with it that
 toolchain links maths functions that return in fp0 to code that looks in d0,
 and `sqrt(2)` is 0.)
 
-What is left is still mostly float: about 470,000 multiplies and 400,000 adds
-a frame, `__mulsf3` 27% of the frame, `__addsf3` and `__subsf3` 24%.
+## Tenth round: set-up and vertices in integers (done)
+
+What still made float calls was counted (`CALLS=`, `test/emu68model/`): 1.09
+million a frame, a third in the world's spans, a third in triangle set-up, a
+third in the vertices. Now 48,000, over half of them FitzQuake's own.
+
+- **`s_tritemp.h`**: edges, area and the gradients of depth, colours and
+  integer texture coordinates, for *all* triangle functions. They have to share
+  it: drawing a surface again in another state needs the very same depths.
+  Fog is set up only if it is on. Float texture coordinates (the general paths)
+  have their old set-up, from variables only filled in if `floats`. The step
+  from line to line is picked with a mask, not a branch.
+- **`dualtex_world_span()` and `dualtex_span()`**: five integers below 2^28,
+  scaled for the triangle (`dualtex_scales()`), an integer reciprocal, mip level
+  and run length without floats. Both units need q = 1; projective texture
+  coordinates go to `multitextured_triangle`.
+- **Vertices** (only with `NOVA_SOFT_FLOAT`, which `mmath.h` sets in a software
+  float build): a row of the transform is one sum of products, projection one
+  reciprocal, the clip test compares bits.
+- **Lines and points** take window coordinates to 1/2048 pixel before cutting
+  them to pixels (`NOVA_PIXEL`). Whole coordinates in 2D are 99.99999 after the
+  matrices as often as not, and 2% of them used to land a pixel off.
+
+Modelled as software float, all rounds since the eighth:
+
+| ms a frame | before | 8th | 9th | 10th |
+|---|---|---|---|---|
+| demo1, frames 300 to 305 | 210 | 146 | 67 | **19.7** |
+| demo1, frames 60 to 62 | 340 | 262 | 136 | **38.1** |
+
+(The last with two small changes in FitzQuake's `r_alias.c`.)
+
+**Quality.** Not byte-identical to the floats. The arithmetic is closer to
+exact (against doubles, the worst texture position in `bench` was off by
+14.5/2048 texel and is now by 5.7), but that does not show: what misplaces
+texels is the vertices' rounding to 1/16 pixel and the 16-pixel runs, which
+both versions share. So vertices are now rounded to the nearest 1/16 instead of
+cut to it (`snapHalf`, `s_tritemp.h`), at no cost. Against a reference that
+works out every texel in doubles from unrounded vertices, every 11th frame of
+three demos, 3D view:
+
+| off by more than 8 levels | demo1 | demo2 | demo3 | odd pixels, all three |
+|---|---|---|---|---|
+| original library | 1.41% | 1.04% | 2.08% | 359 |
+| this round, vertices cut | 1.42% | 1.04% | 2.09% | 383 |
+| this round, vertices to nearest | **0.87%** | **0.71%** | **1.51%** | **222** |
+
+(An odd pixel is unlike anything within two pixels of it in the reference.)
+Pixels nothing is drawn to, found by comparing runs with `gl_clear` 0 and 1:
+17 before, 15 now.
+
+**Judge a change to the texturing against exact positions, not against the
+previous build.** A row of wrong pixels in demo3 looked like a fault of the new
+code because the old one happened to get that row right; in other places it was
+the other way round. The reference is a copy of the library with
+`SUB_PIXEL_BITS` 11 and, in the two-unit span function, `s` and `t` of each
+pixel from the plane through the triangle's `win` and `texcoord`.
+
+Tried and dropped: keeping a triangle's texture coordinates 1/128 texel inside
+of their own range, so that a pixel centre exactly on the edge of a surface
+cannot wrap round to the texture's opposite border. It does that (a test of
+such quads went from 1 wrong pixel in 100 to 1 in 100,000, the original library
+being as bad as this one), but in the demos it changed nothing for the better
+and took 0.3 to 0.6 ms.
+
+**Checked**: `fixtest.c` (the arithmetic against doubles); `btest.sh`, now over
+1152 combinations, with the address and overflow sanitizers; `lines`; `bench`
+built with the owner's compiler and run under vamos draws the same as on a PC
+in all 48 configurations, so nothing depends on byte order. **Not yet timed on
+a PiStorm.**
+
+Gotchas:
+
+- `NOVA_SOFT_FLOAT` can be defined on a PC (`CFLAGS="-DNOVA_SOFT_FLOAT=1
+  -DUSE_IEEE"`), and should be for tests: the vertex code is not used otherwise.
+- Sums that always round down turn 100 into 99.99999. `nova_align()` rounds,
+  for that reason only.
+- Shift counts depend on the triangle and can be negative for slivers;
+  `nova_shift()` gives 0 when a gradient does not fit.
+
+What is left, demo1 frames 60 to 62: the world's triangles 29% (pixels, evenly
+spread), vertices 18%, model triangles 12%, then a long tail.
 
 ## Ideas not done yet
 
-- **Fewer float operations**, which is where the time of a software float
-  build is (ninth round). In order of promise: `dualtex_world_span()` in fixed
-  point altogether (its five values, the perspective divide and the mip level
-  are still floats, some 20 operations a run of 16 pixels); the same for
-  `affine_mip_textured_triangle` (alias models), which also has unit 0's
-  gradients worked out per small triangle; `transform_points3_general` and the
-  clip test. After that `__mulsf3` and `__addsf3` in assembler: gcc's take 75
-  and 60 instructions.
+- **More of the vertex side**: `interp_color_multitex` and `clip_tri_4`
+  (clipped triangles) and `matmul4` make most of NovaMesa's remaining 20,000
+  float calls a frame; 1 to 2 ms in the model.
 - **Direct blended lines and points in the driver.** Flat blended triangles
   are done (fifth round). Blended lines and points, and smooth shaded blended
   triangles, still go through swrast's generic functions and span pipeline

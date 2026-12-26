@@ -72,10 +72,10 @@
 
 /*void line( GLcontext *ctx, const SWvertex *vert0, const SWvertex *vert1 )*/
 {
-   GLint x0 = (GLint) vert0->win[0];
-   GLint x1 = (GLint) vert1->win[0];
-   GLint y0 = (GLint) vert0->win[1];
-   GLint y1 = (GLint) vert1->win[1];
+   GLint x0 = NOVA_PIXEL(vert0->win[0]);
+   GLint x1 = NOVA_PIXEL(vert1->win[0]);
+   GLint y0 = NOVA_PIXEL(vert0->win[1]);
+   GLint y1 = NOVA_PIXEL(vert1->win[1]);
    GLint dx, dy;
 #ifdef INTERP_XY
    GLint xstep, ystep;
@@ -169,8 +169,8 @@
    /* Cull primitives with malformed coordinates.
     */
    {
-      float tmp = vert0->win[0] + vert0->win[1] + vert1->win[0] + vert1->win[1];
-      if (IS_INF_OR_NAN(tmp))
+      if ((NOVA_NOT_FINITE(vert0->win[0]) | NOVA_NOT_FINITE(vert0->win[1])
+           | NOVA_NOT_FINITE(vert1->win[0]) | NOVA_NOT_FINITE(vert1->win[1])) < 0)
 	 return;
    }
 

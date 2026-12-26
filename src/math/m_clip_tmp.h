@@ -63,6 +63,17 @@ static GLvector4f * _XFORMAPI TAG(cliptest_points4)( GLvector4f *clip_vec,
       mask |= (((cw < -cy) << CLIP_BOTTOM_SHIFT));
       mask |= (((cw < cz) << CLIP_FAR_SHIFT));
       mask |= (((cw < -cz) << CLIP_NEAR_SHIFT));
+#elif defined(NOVA_SOFT_FLOAT)
+      /* NOVA: cx > cw and so on, compared as integers.  Same results. */
+      GLubyte mask = 0;
+      const GLint kx = nova_order(cx), ky = nova_order(cy), kz = nova_order(cz);
+      const GLint kw = nova_order(cw);
+      if (NOVA_RARELY(kx > kw)) mask |= CLIP_RIGHT_BIT;
+      if (NOVA_RARELY(-kx > kw)) mask |= CLIP_LEFT_BIT;
+      if (NOVA_RARELY(ky > kw)) mask |= CLIP_TOP_BIT;
+      if (NOVA_RARELY(-ky > kw)) mask |= CLIP_BOTTOM_BIT;
+      if (NOVA_RARELY(kz > kw)) mask |= CLIP_FAR_BIT;
+      if (NOVA_RARELY(-kz > kw)) mask |= CLIP_NEAR_BIT;
 #else /* !defined(macintosh)) */
       GLubyte mask = 0;
       if (-cx + cw < 0) mask |= CLIP_RIGHT_BIT;
@@ -83,11 +94,15 @@ static GLvector4f * _XFORMAPI TAG(cliptest_points4)( GLvector4f *clip_vec,
 	 vProj[i][2] = 0;
 	 vProj[i][3] = 1;
       } else {
+#ifdef NOVA_SOFT_FLOAT
+	 nova_project(vProj[i], cx, cy, cz, cw);
+#else
 	 GLfloat oow = 1.0F / cw;
 	 vProj[i][0] = cx * oow;
 	 vProj[i][1] = cy * oow;
 	 vProj[i][2] = cz * oow;
 	 vProj[i][3] = oow;
+#endif
       }
    }
 
@@ -129,6 +144,17 @@ static GLvector4f * _XFORMAPI TAG(cliptest_np_points4)( GLvector4f *clip_vec,
       mask |= (((cw < -cy) << CLIP_BOTTOM_SHIFT));
       mask |= (((cw < cz) << CLIP_FAR_SHIFT));
       mask |= (((cw < -cz) << CLIP_NEAR_SHIFT));
+#elif defined(NOVA_SOFT_FLOAT)
+      /* NOVA: cx > cw and so on, compared as integers.  Same results. */
+      GLubyte mask = 0;
+      const GLint kx = nova_order(cx), ky = nova_order(cy), kz = nova_order(cz);
+      const GLint kw = nova_order(cw);
+      if (NOVA_RARELY(kx > kw)) mask |= CLIP_RIGHT_BIT;
+      if (NOVA_RARELY(-kx > kw)) mask |= CLIP_LEFT_BIT;
+      if (NOVA_RARELY(ky > kw)) mask |= CLIP_TOP_BIT;
+      if (NOVA_RARELY(-ky > kw)) mask |= CLIP_BOTTOM_BIT;
+      if (NOVA_RARELY(kz > kw)) mask |= CLIP_FAR_BIT;
+      if (NOVA_RARELY(-kz > kw)) mask |= CLIP_NEAR_BIT;
 #else /* !defined(macintosh)) */
       GLubyte mask = 0;
       if (-cx + cw < 0) mask |= CLIP_RIGHT_BIT;

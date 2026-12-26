@@ -28,6 +28,8 @@
  * Usage: harness [-q] [-f] program [args...]
  *   -q   no per-function table, totals only
  *   -f   per-function table with the float column breakdown
+ * With CALLS=file, each report also writes how often each call of a software
+ * float routine (__mulsf3 and so on) ran; callers.py sums that up.
  * With PCHIST=file in the environment, each report also writes, for every
  * instruction address, the times it ran and the dispatches that left from
  * it (pchist.py turns that into source lines).
@@ -74,6 +76,8 @@ typedef struct { uint32_t a, e; const char *name;
 static Fn fn[MAXFN]; static int nfn;
 static uint32_t textLo, textHi; static uint16_t *fnOf;   /* per halfword of text: index + 1 */
 static int curFn = -1;
+static uint32_t *callCnt, *callTo;   /* CALLS=file: calls of the float routines, by the address of the call */
+static uint8_t *isFloat;
 static uint32_t *pcIns, *pcDisp;   /* PCHIST: per halfword of text */
 
 /* ---- the model ---- */
@@ -316,6 +320,7 @@ void my_hook(unsigned int pc)
         prevPC = 0xFFFFFFFF;
         return;
     }
+    if (callCnt && measuring && prevPC != 0xFFFFFFFF && pc >= textLo && pc < textHi && isFloat[(pc - textLo) >> 1] && prevPC >= textLo && prevPC < textHi) { callCnt[(prevPC - textLo) >> 1]++; callTo[(prevPC - textLo) >> 1] = pc; }
     if (prevPC != 0xFFFFFFFF) transition(pc);
     if (unitCount >= 256) dispatch(pc, 0, prevPC);
     unitCount++;
@@ -367,6 +372,9 @@ static void report(const char *name)
            (unsigned long long)tot.fconv, (unsigned long long)tot.fother, (unsigned long long)tot.fbcc,
            (unsigned long long)tot.mul, (unsigned long long)tot.div,
            (unsigned long long)tot.rd, (unsigned long long)tot.wr);
+    if (callCnt) { FILE *o = fopen(getenv("CALLS"), "w");
+        for (uint32_t k = 0; k < (textHi - textLo) / 2; k++) if (callCnt[k]) { Fn *f = fn_at(callTo[k]); fprintf(o, "%08x %s %u\n", textLo + k * 2, f ? f->name : "?", callCnt[k]); }
+        fclose(o); }
     if (pcIns && getenv("PCHIST")) {
         FILE *o = fopen(getenv("PCHIST"), "w");
         if (o) { for (uint32_t k = 0; k < (textHi - textLo) / 2; k++) if (pcIns[k] || pcDisp[k])
@@ -453,6 +461,10 @@ int main(int argc, char **argv)
     if (mem == MAP_FAILED) { perror("mmap"); return 1; }
     load_elf(argv[ai]);
     if (getenv("PCHIST")) { pcIns = calloc((textHi - textLo) / 2 + 1, 4); pcDisp = calloc((textHi - textLo) / 2 + 1, 4); }
+    if (getenv("CALLS")) { callCnt = calloc((textHi - textLo) / 2 + 1, 4); callTo = calloc((textHi - textLo) / 2 + 1, 4); isFloat = calloc((textHi - textLo) / 2 + 1, 1);
+        for (int i = 0; i < nfn; i++) { const char *n = fn[i].name; size_t l = strlen(n);
+            if (n[0] == '_' && n[1] == '_' && l > 5 && (!strcmp(n + l - 3, "sf3") || !strcmp(n + l - 3, "sf2") || !strcmp(n + l - 3, "df3") || !strcmp(n + l - 3, "df2") || !strcmp(n + l - 4, "sisf") || !strcmp(n + l - 4, "sfsi") || !strcmp(n + l - 4, "sidf") || !strcmp(n + l - 4, "dfsi")))
+                isFloat[(fn[i].a - textLo) >> 1] = 1; } }
     fds[0] = 1; fds[1] = 2; fds[2] = 3;
     /* trap #0 -> the stub */
     wr32(32 * 4, TRAPSTUB); wr16(TRAPSTUB, 0x4E73);

@@ -250,6 +250,21 @@ TAG(transform_points2_general)( GLvector4f *to_vec,
    const GLfloat m2 = m[2],  m6 = m[6],  m14 = m[14];
    const GLfloat m3 = m[3],  m7 = m[7],  m15 = m[15];
    GLuint i;
+#ifdef NOVA_SOFT_FLOAT
+   /* NOVA: a row is one sum of products instead of 4 float operations, each
+    * a library call; see nova_fixed.h
+    */
+   nova_num n[16];
+   for (i = 0; i < 16; i++)
+      n[i] = nova_unpack(m[i]);
+   STRIDE_LOOP {
+      const nova_num ox = nova_unpack(from[0]), oy = nova_unpack(from[1]);
+      to[i][0] = nova_madd2(n[0], ox, n[4], oy, n[12]);
+      to[i][1] = nova_madd2(n[1], ox, n[5], oy, n[13]);
+      to[i][2] = nova_madd2(n[2], ox, n[6], oy, n[14]);
+      to[i][3] = nova_madd2(n[3], ox, n[7], oy, n[15]);
+   }
+#else
    STRIDE_LOOP {
       const GLfloat ox = from[0], oy = from[1];
       to[i][0] = m0 * ox + m4 * oy + m12;
@@ -257,6 +272,7 @@ TAG(transform_points2_general)( GLvector4f *to_vec,
       to[i][2] = m2 * ox + m6 * oy + m14;
       to[i][3] = m3 * ox + m7 * oy + m15;
    }
+#endif
    to_vec->size = 4;
    to_vec->flags |= VEC_SIZE_4;
    to_vec->count = from_vec->count;
@@ -420,6 +436,21 @@ TAG(transform_points3_general)( GLvector4f *to_vec,
    const GLfloat m2 = m[2],  m6 = m[6],  m10 = m[10],  m14 = m[14];
    const GLfloat m3 = m[3],  m7 = m[7],  m11 = m[11],  m15 = m[15];
    GLuint i;
+#ifdef NOVA_SOFT_FLOAT
+   /* NOVA: a row is one sum of products instead of 6 float operations, each
+    * a library call; see nova_fixed.h
+    */
+   nova_num n[16];
+   for (i = 0; i < 16; i++)
+      n[i] = nova_unpack(m[i]);
+   STRIDE_LOOP {
+      const nova_num ox = nova_unpack(from[0]), oy = nova_unpack(from[1]), oz = nova_unpack(from[2]);
+      to[i][0] = nova_madd3(n[0], ox, n[4], oy, n[8], oz, n[12]);
+      to[i][1] = nova_madd3(n[1], ox, n[5], oy, n[9], oz, n[13]);
+      to[i][2] = nova_madd3(n[2], ox, n[6], oy, n[10], oz, n[14]);
+      to[i][3] = nova_madd3(n[3], ox, n[7], oy, n[11], oz, n[15]);
+   }
+#else
    STRIDE_LOOP {
       const GLfloat ox = from[0], oy = from[1], oz = from[2];
       to[i][0] = m0 * ox + m4 * oy + m8  * oz + m12;
@@ -427,6 +458,7 @@ TAG(transform_points3_general)( GLvector4f *to_vec,
       to[i][2] = m2 * ox + m6 * oy + m10 * oz + m14;
       to[i][3] = m3 * ox + m7 * oy + m11 * oz + m15;
    }
+#endif
    to_vec->size = 4;
    to_vec->flags |= VEC_SIZE_4;
    to_vec->count = from_vec->count;
