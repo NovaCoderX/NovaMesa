@@ -1785,207 +1785,6 @@ static const GLubyte nova_clamp255[1024] = {
    }
 
 
-static void
-dualtex_span( GLcontext *ctx, struct sw_span *span,
-              const struct dualtex_info *info )
-{
-   /* homogeneous texcoords, pre-scaled so that s/q is in base-level texels */
-   GLfloat hs[2], ht[2], hq[2];          /* at the start of the sub-span */
-   GLfloat hsStep[2], htStep[2], hqStep[2];
-   GLfloat sBias[2], tBias[2];           /* whole repeats removed, see below */
-   GLfloat sTex[2], tTex[2], invQ[2];    /* divided values, start of sub-span */
-   GLfixed sFix[2], tFix[2];
-   GLchan *dest = span->array->rgba[0];
-   const GLint shift = 8 - info->rgbShift;
-   const GLfixed alphaStep = span->alphaStep;
-   GLfixed alpha = span->alpha;
-   /* NOVA: the vertex colour, only used by decal mode with a modulating unit 0 */
-   const GLfixed crStep = span->redStep, cgStep = span->greenStep;
-   const GLfixed cbStep = span->blueStep;
-   GLfixed cr = span->red, cg = span->green, cb = span->blue;
-   const GLint mshift = 8 - info->mod0Shift;
-   GLuint left = span->end;
-   GLuint u;
-
-   if (info->zReject && span_hidden(ctx, span))
-      return;
-
-   for (u = 0; u < 2; u++) {
-      const struct dualtex_unit *du = &info->unit[u];
-      hs[u] = span->tex[u][0] * du->width;
-      ht[u] = span->tex[u][1] * du->height;
-      hq[u] = span->tex[u][3];
-      hsStep[u] = span->texStepX[u][0] * du->width;
-      htStep[u] = span->texStepX[u][1] * du->height;
-      hqStep[u] = span->texStepX[u][3];
-
-      invQ[u] = (hq[u] == 0.0F) ? 1.0F : (1.0F / hq[u]);
-      sTex[u] = hs[u] * invQ[u];
-      tTex[u] = ht[u] * invQ[u];
-
-      /* The texture repeats, so drop the whole repeats at the left end of
-       * the span.  That keeps the fixed-point coordinates small however far
-       * from the texture origin the polygon is.
-       */
-      sBias[u] = (GLfloat) IFLOOR(sTex[u] / du->width) * du->width;
-      tBias[u] = (GLfloat) IFLOOR(tTex[u] / du->height) * du->height;
-      sFix[u] = (GLfixed) ((sTex[u] - sBias[u]) * FIXED_SCALE);
-      tFix[u] = (GLfixed) ((tTex[u] - tBias[u]) * FIXED_SCALE);
-   }
-
-   while (left > 0) {
-      /* NOVA: shorter runs where perspective is strong, see persp_run_shift.
-       * The two units nearly always share q; if not, the shorter run wins.
-       */
-      GLuint runShift = persp_run_shift(hq[0], hqStep[0], left);
-      GLuint n;
-      const struct gl_texture_image *img[2];
-      GLint level[2];
-      GLfixed sStep[2], tStep[2];
-      GLuint i;
-
-      if (hq[1] != hq[0] || hqStep[1] != hqStep[0]) {
-         const GLuint shift1 = persp_run_shift(hq[1], hqStep[1], left);
-         if (shift1 < runShift)
-            runShift = shift1;
-      }
-      n = (left > (1u << runShift)) ? (1u << runShift) : left;
-
-      for (u = 0; u < 2; u++) {
-         const struct dualtex_unit *du = &info->unit[u];
-         GLfixed sEnd, tEnd;
-
-         /* Mipmap level for this sub-span, from the texel footprint of a
-          * pixel at its left end.  Same quantity compute_lambda() takes the
-          * log2 of, but level k is simply rho in (2^(k-0.5), 2^(k+0.5)].
-          */
-         level[u] = 0;
-         if (du->maxLevel > 0) {
-            const GLfloat dudx = FABSF((hsStep[u] - sTex[u] * hqStep[u]) * invQ[u]);
-            const GLfloat dvdx = FABSF((htStep[u] - tTex[u] * hqStep[u]) * invQ[u]);
-            const GLfloat dudy = FABSF((span->texStepY[u][0] * du->width
-                                        - sTex[u] * span->texStepY[u][3]) * invQ[u]);
-            const GLfloat dvdy = FABSF((span->texStepY[u][1] * du->height
-                                        - tTex[u] * span->texStepY[u][3]) * invQ[u]);
-            const GLfloat maxU = MAX2(dudx, dudy);
-            const GLfloat maxV = MAX2(dvdx, dvdy);
-            const GLfloat rho = MAX2(maxU, maxV);
-            GLfloat threshold = 1.41421356F;
-            while (level[u] < du->maxLevel && rho > threshold) {
-               level[u]++;
-               threshold *= 2.0F;
-            }
-         }
-         img[u] = du->obj->Image[du->obj->BaseLevel + level[u]];
-
-         /* perspective-correct coordinates at the right end of the sub-span */
-         hs[u] += hsStep[u] * (GLfloat) n;
-         ht[u] += htStep[u] * (GLfloat) n;
-         hq[u] += hqStep[u] * (GLfloat) n;
-         invQ[u] = (hq[u] == 0.0F) ? 1.0F : (1.0F / hq[u]);
-         sTex[u] = hs[u] * invQ[u];
-         tTex[u] = ht[u] * invQ[u];
-         sEnd = (GLfixed) ((sTex[u] - sBias[u]) * FIXED_SCALE);
-         tEnd = (GLfixed) ((tTex[u] - tBias[u]) * FIXED_SCALE);
-
-         if (n == (1u << runShift)) {
-            sStep[u] = (sEnd - sFix[u]) >> runShift;
-            tStep[u] = (tEnd - tFix[u]) >> runShift;
-         }
-         else {
-            sStep[u] = (sEnd - sFix[u]) / (GLint) n;
-            tStep[u] = (tEnd - tFix[u]) / (GLint) n;
-         }
-      }
-
-      {
-         /* Everything the inner loop needs, in locals.  Coordinates are
-          * moved to the chosen mip level, and bilinear sampling is centred
-          * by the usual half-texel offset.
-          */
-         const GLchan *data0 = (const GLchan *) img[0]->Data;
-         const GLchan *data1 = (const GLchan *) img[1]->Data;
-         const GLint comps0 = info->unit[0].comps;
-         const GLint wmask0 = img[0]->Width - 1,  hmask0 = img[0]->Height - 1;
-         const GLint wmask1 = img[1]->Width - 1,  hmask1 = img[1]->Height - 1;
-         const GLint wlog0 = img[0]->WidthLog2,   wlog1 = img[1]->WidthLog2;
-         const GLint half0 = info->unit[0].linear ? FIXED_HALF : 0;
-         const GLint half1 = info->unit[1].linear ? FIXED_HALF : 0;
-         GLfixed s0 = (sFix[0] >> level[0]) - half0;
-         GLfixed t0 = (tFix[0] >> level[0]) - half0;
-         GLfixed s1 = (sFix[1] >> level[1]) - half1;
-         GLfixed t1 = (tFix[1] >> level[1]) - half1;
-         const GLfixed ds0 = sStep[0] >> level[0], dt0 = tStep[0] >> level[0];
-         const GLfixed ds1 = sStep[1] >> level[1], dt1 = tStep[1] >> level[1];
-         if (info->decal) {
-            const GLint comps1 = 4;
-            if (info->mod0Shift < 0) {
-               DUALTEX_DECAL_BY_FILTER(DUALTEX_BASE_REPLACE)
-            }
-            else {
-               DUALTEX_DECAL_BY_FILTER(DUALTEX_BASE_MODULATE)
-            }
-         }
-         else {
-            const GLint comps1 = 3;
-            /* NOVA: unit 1 bilinear and magnified enough that a scanline stays
-             * in one texel for several pixels, see DUALTEX_LOOP_LMCELL
-             */
-            const GLboolean lmCell = (GLboolean)
-               (FIXED_SHIFT == 11      /* the products are sized for this */
-                && info->unit[1].linear
-                && ds1 >= -DUALTEX_LMCELL_MAXSTEP && ds1 <= DUALTEX_LMCELL_MAXSTEP
-                && dt1 >= -DUALTEX_LMCELL_MAXSTEP && dt1 <= DUALTEX_LMCELL_MAXSTEP);
-
-            if (info->unit[0].linear) {
-               if (lmCell) {
-                  DUALTEX_LOOP_LMCELL(DUALTEX_LINEAR)
-               }
-               else if (info->unit[1].linear) {
-                  DUALTEX_LOOP(DUALTEX_LINEAR, DUALTEX_LINEAR)
-               }
-               else {
-                  DUALTEX_LOOP(DUALTEX_LINEAR, DUALTEX_NEAREST)
-               }
-            }
-            else {
-               if (lmCell && comps0 == 3 && alphaStep == 0 && shift == 7) {
-                  /* NOVA: Quake's world with overbright lightmaps, with the
-                   * state as constants: no multiply by comps0, alpha
-                   * hoisted out, fewer live variables and so fewer spills.
-                   * Same code, same results; see test/emu68model.
-                   */
-                  const GLint comps0 = 3;
-                  const GLfixed alphaStep = 0;
-                  const GLint shift = 7;
-                  DUALTEX_LOOP_LMCELL(DUALTEX_NEAREST)
-               }
-               else if (lmCell) {
-                  DUALTEX_LOOP_LMCELL(DUALTEX_NEAREST)
-               }
-               else if (info->unit[1].linear) {
-                  DUALTEX_LOOP(DUALTEX_NEAREST, DUALTEX_LINEAR)
-               }
-               else {
-                  DUALTEX_LOOP(DUALTEX_NEAREST, DUALTEX_NEAREST)
-               }
-            }
-         }
-      }
-
-      /* Start the next sub-span from the exact end point rather than the
-       * accumulated steps, so rounding error cannot build up along the span.
-       */
-      for (u = 0; u < 2; u++) {
-         sFix[u] = (GLfixed) ((sTex[u] - sBias[u]) * FIXED_SCALE);
-         tFix[u] = (GLfixed) ((tTex[u] - tBias[u]) * FIXED_SCALE);
-      }
-      left -= n;
-   }
-
-   ASSERT(span->arrayMask & SPAN_RGBA);
-   write_textured_span(ctx, span, info->zDirect);  /* NOVA */
-}
 
 
 /*
@@ -2148,30 +1947,13 @@ dualtex_grey_run( DUALTEX_RUN_PARAMS, const GLint shift, const GLboolean less )
    }
 }
 
-/* all but the commonest state (RGB scale 2 and GL_LEQUAL), out of line */
-static NOVA_NOINLINE void
-dualtex_grey_run_any( DUALTEX_RUN_PARAMS, GLint shift, GLboolean less )
-{
-   if (shift == 7) {
-      if (less)
-         dualtex_grey_run(DUALTEX_RUN_ARGS, 7, GL_TRUE);
-      else
-         dualtex_grey_run(DUALTEX_RUN_ARGS, 7, GL_FALSE);
-   }
-   else {
-      if (less)
-         dualtex_grey_run(DUALTEX_RUN_ARGS, 8, GL_TRUE);
-      else
-         dualtex_grey_run(DUALTEX_RUN_ARGS, 8, GL_FALSE);
-   }
-}
-
 /*
  * n > 0 pixels under a grey lightmap that moves too fast to be stepped
  * (surfaces far away or at a glancing angle): DUALTEX_LINEAR for one channel.
  */
-static INLINE void
-dualtex_grey_run_minified( DUALTEX_RUN_PARAMS, GLint shift, GLboolean less )
+static NOVA_ALWAYS_INLINE void
+dualtex_grey_run_minified( DUALTEX_RUN_PARAMS, const GLint shift,
+                           const GLboolean less )
 {
    const GLint tshift0 = FIXED_SHIFT - wlog0;
    const GLint tmask0 = hmask0 << wlog0;
@@ -2201,6 +1983,34 @@ dualtex_grey_run_minified( DUALTEX_RUN_PARAMS, GLint shift, GLboolean less )
       s1 += ds1;  t1 += dt1;
    } while (--n);
 }
+
+/* all but the commonest state (RGB scale 2 and GL_LEQUAL), out of line */
+#define DUALTEX_BY_STATE(RUN)						\
+   if (shift == 7) {							\
+      if (less)								\
+         RUN(DUALTEX_RUN_ARGS, 7, GL_TRUE);				\
+      else								\
+         RUN(DUALTEX_RUN_ARGS, 7, GL_FALSE);				\
+   }									\
+   else {								\
+      if (less)								\
+         RUN(DUALTEX_RUN_ARGS, 8, GL_TRUE);				\
+      else								\
+         RUN(DUALTEX_RUN_ARGS, 8, GL_FALSE);				\
+   }
+
+static NOVA_NOINLINE void
+dualtex_grey_run_any( DUALTEX_RUN_PARAMS, GLint shift, GLboolean less )
+{
+   DUALTEX_BY_STATE(dualtex_grey_run)
+}
+
+static NOVA_NOINLINE void
+dualtex_grey_run_minified_any( DUALTEX_RUN_PARAMS, GLint shift, GLboolean less )
+{
+   DUALTEX_BY_STATE(dualtex_grey_run_minified)
+}
+#undef DUALTEX_BY_STATE
 
 /* v / 2^s for s > -31, rounded down */
 #define DUALTEX_SHIFT(V, S)  \
@@ -2239,6 +2049,60 @@ dualtex_run_shift( GLint q, GLint qStep, GLint error, GLuint left )
 }
 
 
+/*
+ * The perspective divide: recip = 2^61 / (hq << qn), about 30 bits.
+ * nova_mulhi(x, recip) is then x / hq * 2^(29 - qn), and the shifts take that
+ * from the scales in k to fixed point.
+ */
+#define DUALTEX_DIVIDE_VARS  GLint recip, qn, shift0, shift1;
+#define DUALTEX_DIVIDE							\
+   {									\
+      const GLint q_ = NOVA_LIKELY(hq > 0) ? hq : 1;			\
+      qn = NOVA_CLZ(q_) - 1;						\
+      recip = nova_recip(q_ << qn);					\
+      shift0 = 18 - qn + k[0] - k[2];					\
+      shift1 = 18 - qn + k[1] - k[2];					\
+   }
+#define DUALTEX_FIXED(H, SH)  DUALTEX_SHIFT(nova_mulhi(H, recip) + 1, SH)
+
+/*
+ * The mip level for a run, from the texel footprint of a pixel at its left
+ * end.  Same quantity compute_lambda() takes the log2 of, but level k is
+ * simply rho in (2^(k-0.5), 2^(k+0.5)].  d[xy] are the steps of s and t.
+ *
+ * A footprint is (ds - s/q * dq) / q; 1/q is common to the four of them and
+ * can wait until the largest is known.
+ */
+static INLINE GLint
+dualtex_level( GLint hs, GLint ht, const GLint dx[2], const GLint dy[2],
+               GLint dqdx, GLint dqdy, GLint recip, GLint qn, GLint shift,
+               GLint maxLevel )
+{
+   const GLint sq = nova_mulhi(hs, recip), tq = nova_mulhi(ht, recip);
+   GLint rho, m, level, over;
+#define DUALTEX_FOOTPRINT(D, TEX, DQ)					\
+   (D - (GLint) ((GLuint) nova_mulhi(TEX, DQ) << (qn + 3)))
+   rho = DUALTEX_FOOTPRINT(dx[0], sq, dqdx);  rho ^= rho >> 31;
+   m = DUALTEX_FOOTPRINT(dx[1], tq, dqdx);  m ^= m >> 31;
+   DUALTEX_IMAX(rho, m)
+   m = DUALTEX_FOOTPRINT(dy[0], sq, dqdy);  m ^= m >> 31;
+   DUALTEX_IMAX(rho, m)
+   m = DUALTEX_FOOTPRINT(dy[1], tq, dqdy);  m ^= m >> 31;
+   DUALTEX_IMAX(rho, m)
+#undef DUALTEX_FOOTPRINT
+   /* texels per pixel in fixed point, at most 128 of them */
+   rho = nova_mulhi(rho, recip);
+   rho = DUALTEX_SHIFT(rho, shift);
+   rho = NOVA_LIKELY((GLuint) rho < (1u << 18)) ? rho : (1 << 18);
+   /* times sqrt(1/2) */
+   rho = ((rho >> 2) * 11585) >> 12;
+   level = 32 - FIXED_SHIFT - NOVA_CLZ(rho | 1);
+   level &= ~(level >> 31);
+   over = level - maxLevel;
+   return level - (over & ~(over >> 31));
+}
+
+
 static INLINE void
 dualtex_world_span( GLcontext *ctx, const struct sw_span *span,
                     const struct dualtex_info *info, const GLint k[3],
@@ -2261,7 +2125,7 @@ dualtex_world_span( GLcontext *ctx, const struct sw_span *span,
    GLint hq = start[4];
    GLfixed sBias0, tBias0, sBias1, tBias1;   /* whole repeats, as below */
    GLfixed sFix0, tFix0, sFix1, tFix1;
-   GLint recip, qn, shift0, shift1;
+   DUALTEX_DIVIDE_VARS
 
    if (NOVA_UNLIKELY(span_hidden(ctx, span)))
       return;
@@ -2269,20 +2133,6 @@ dualtex_world_span( GLcontext *ctx, const struct sw_span *span,
    dst = SWRAST_CONTEXT(ctx)->Driver.ARGB32Rows[span->y] + span->x;
    zb = (GLushort *) ctx->DrawBuffer->DepthBuffer
       + ctx->DrawBuffer->Width * span->y + span->x;
-
-   /* The perspective divide: recip = 2^61 / (hq << qn), about 30 bits.
-    * nova_mulhi(x, recip) is then x / hq * 2^(29 - qn), and the shifts take
-    * that from the scales in k to fixed point.
-    */
-#define DUALTEX_DIVIDE							\
-   {									\
-      const GLint q_ = NOVA_LIKELY(hq > 0) ? hq : 1;			\
-      qn = NOVA_CLZ(q_) - 1;						\
-      recip = nova_recip(q_ << qn);					\
-      shift0 = 18 - qn + k[0] - k[2];					\
-      shift1 = 18 - qn + k[1] - k[2];					\
-   }
-#define DUALTEX_FIXED(H, SH)  DUALTEX_SHIFT(nova_mulhi(H, recip) + 1, SH)
 
    DUALTEX_DIVIDE
    sFix0 = DUALTEX_FIXED(hs0, shift0);  tFix0 = DUALTEX_FIXED(ht0, shift0);
@@ -2300,33 +2150,9 @@ dualtex_world_span( GLcontext *ctx, const struct sw_span *span,
       GLfixed ds0, dt0, ds1, dt1;
       GLint level = 0;
 
-      if (u0->maxLevel > 0) {
-         /* dualtex_span()'s choice of mip level.  A footprint is
-          * (ds - s/q * dq) / q; 1/q can wait until the largest is known.
-          */
-         const GLint sq = nova_mulhi(hs0, recip), tq = nova_mulhi(ht0, recip);
-         GLint rho, m, over;
-#define DUALTEX_FOOTPRINT(I, TEX, D)					\
-         (D[I] - (GLint) ((GLuint) nova_mulhi(TEX, D[4]) << (qn + 3)))
-         rho = DUALTEX_FOOTPRINT(0, sq, dx);  rho ^= rho >> 31;
-         m = DUALTEX_FOOTPRINT(1, tq, dx);  m ^= m >> 31;
-         DUALTEX_IMAX(rho, m)
-         m = DUALTEX_FOOTPRINT(0, sq, dy);  m ^= m >> 31;
-         DUALTEX_IMAX(rho, m)
-         m = DUALTEX_FOOTPRINT(1, tq, dy);  m ^= m >> 31;
-         DUALTEX_IMAX(rho, m)
-#undef DUALTEX_FOOTPRINT
-         /* texels per pixel in fixed point, at most 128 of them */
-         rho = nova_mulhi(rho, recip);
-         rho = DUALTEX_SHIFT(rho, shift0);
-         rho = NOVA_LIKELY((GLuint) rho < (1u << 18)) ? rho : (1 << 18);
-         /* times sqrt(1/2); level k is (2^(k-0.5), 2^(k+0.5)] */
-         rho = ((rho >> 2) * 11585) >> 12;
-         level = 32 - FIXED_SHIFT - NOVA_CLZ(rho | 1);
-         level &= ~(level >> 31);
-         over = level - u0->maxLevel;
-         level -= over & ~(over >> 31);
-      }
+      if (u0->maxLevel > 0)
+         level = dualtex_level(hs0, ht0, dx, dy, dx[4], dy[4], recip, qn,
+                               shift0, u0->maxLevel);
 
       /* perspective-correct coordinates at the right end of the run */
       hs0 += dx[0] * (GLint) n;  ht0 += dx[1] * (GLint) n;
@@ -2374,7 +2200,10 @@ dualtex_world_span( GLcontext *ctx, const struct sw_span *span,
                dualtex_grey_run_any(DUALTEX_RUN_ARGS, shift, less);
          }
          else if (grey) {
-            dualtex_grey_run_minified(DUALTEX_RUN_ARGS, shift, less);
+            if (NOVA_LIKELY(shift == 7 && !less))
+               dualtex_grey_run_minified(DUALTEX_RUN_ARGS, 7, GL_FALSE);
+            else
+               dualtex_grey_run_minified_any(DUALTEX_RUN_ARGS, shift, less);
          }
          else {
             /* coloured light: dualtex_span()'s loops into the span's colour
@@ -2415,8 +2244,6 @@ dualtex_world_span( GLcontext *ctx, const struct sw_span *span,
       sFix0 = sEnd0;  tFix0 = tEnd0;
       sFix1 = sEnd1;  tFix1 = tEnd1;
    }
-#undef DUALTEX_DIVIDE
-#undef DUALTEX_FIXED
 }
 
 
@@ -2446,20 +2273,28 @@ dualtex_world_ok( const GLcontext *ctx )
 }
 
 /*
- * And the triangle: one colour, and texture coordinates with q = 1?
+ * And the triangle: one colour?
  */
 static INLINE GLboolean
-dualtex_world_vertices( const SWvertex *v0, const SWvertex *v1,
-                        const SWvertex *v2 )
+dualtex_one_colour( const SWvertex *v0, const SWvertex *v1,
+                    const SWvertex *v2 )
 {
 #define COLOR_BITS(V)  (*(const GLint *) (V)->color)
-#define NOT_ONE(V, U)  (((const fi_type *) (V)->texcoord[U])[3].i ^ IEEE_ONE)
    return (GLboolean) (((COLOR_BITS(v0) ^ COLOR_BITS(v1))
-                        | (COLOR_BITS(v0) ^ COLOR_BITS(v2))
-                        | NOT_ONE(v0, 0) | NOT_ONE(v0, 1)
+                        | (COLOR_BITS(v0) ^ COLOR_BITS(v2))) == 0);
+#undef COLOR_BITS
+}
+
+/*
+ * Texture coordinates with q = 1?  The spans take that for granted.
+ */
+static INLINE GLboolean
+dualtex_q_is_one( const SWvertex *v0, const SWvertex *v1, const SWvertex *v2 )
+{
+#define NOT_ONE(V, U)  (((const fi_type *) (V)->texcoord[U])[3].i ^ IEEE_ONE)
+   return (GLboolean) ((NOT_ONE(v0, 0) | NOT_ONE(v0, 1)
                         | NOT_ONE(v1, 0) | NOT_ONE(v1, 1)
                         | NOT_ONE(v2, 0) | NOT_ONE(v2, 1)) == 0);
-#undef COLOR_BITS
 #undef NOT_ONE
 }
 
@@ -2468,7 +2303,7 @@ dualtex_world_vertices( const SWvertex *v0, const SWvertex *v1,
  * the three vertices.
  */
 static INLINE void
-dualtex_world_scales( GLint k[3], const struct gl_texture_image *img0,
+dualtex_scales( GLint k[3], const struct gl_texture_image *img0,
                       const struct gl_texture_image *img1,
                       const SWvertex *v0, const SWvertex *v1,
                       const SWvertex *v2 )
@@ -2500,6 +2335,19 @@ dualtex_world_scales( GLint k[3], const struct gl_texture_image *img0,
    k[2] = 28 - eq;
 }
 
+/* what DUALTEX_VERTEX needs */
+#define DUALTEX_SETUP							\
+   const struct gl_texture_object *obj0 = info->unit[0].obj;		\
+   const struct gl_texture_object *obj1 = info->unit[1].obj;		\
+   const struct gl_texture_image *img0 = obj0->Image[obj0->BaseLevel];	\
+   const struct gl_texture_image *img1 = obj1->Image[obj1->BaseLevel];	\
+   GLint k[3];								\
+   dualtex_scales(k, img0, img1, v0, v1, v2);
+
+/* the error bound's share of |dq/dx|, see dualtex_run_shift() */
+#define DUALTEX_ERROR							\
+   ((GLint) (16 * PERSP_MAX_ERROR_K) * ((dtdx[4] ^ (dtdx[4] >> 31)) >> 4))
+
 static void
 dualtex_world_triangle( GLcontext *ctx, const SWvertex *v0,
                         const SWvertex *v1, const SWvertex *v2 )
@@ -2509,25 +2357,232 @@ dualtex_world_triangle( GLcontext *ctx, const SWvertex *v0,
 
 #define SETUP_CODE							\
    const struct dualtex_info *info = &SWRAST_CONTEXT(ctx)->DualTex;	\
-   const struct gl_texture_object *obj0 = info->unit[0].obj;		\
-   const struct gl_texture_object *obj1 = info->unit[1].obj;		\
-   const struct gl_texture_image *img0 = obj0->Image[obj0->BaseLevel];	\
-   const struct gl_texture_image *img1 = obj1->Image[obj1->BaseLevel];	\
-   GLint k[3];								\
-   dualtex_world_scales(k, img0, img1, v0, v1, v2);			\
+   DUALTEX_SETUP							\
    span.alpha = ChanToFixed(v2->color[ACOMP]);
 
-/* the error bound's share of |dq/dx|, see dualtex_run_shift() */
 #define RENDER_SPAN( span )						\
-   dualtex_world_span(ctx, &span, info, k,				\
-                      (GLint) (16 * PERSP_MAX_ERROR_K)			\
-                      * (((dtdx[4] ^ (dtdx[4] >> 31))) >> 4),		\
+   dualtex_world_span(ctx, &span, info, k, DUALTEX_ERROR,		\
                       dtLeft, dtdx, dtdy);
 
 #include "s_tritemp.h"
 }
 
+/*
+ * All other states: both units with their own filter and mip levels, vertex
+ * colours, and whatever _mesa_write_rgba_span() does after texturing.
+ *
+ * NOVA: in integers, as dualtex_world_span().  Both units share q.
+ */
+static void
+dualtex_span( GLcontext *ctx, struct sw_span *span,
+              const struct dualtex_info *info, const GLint k[3],
+              GLint error, const GLint start[5],
+              const GLint dx[5], const GLint dy[5] )
+{
+   GLint hs0 = start[0], ht0 = start[1], hs1 = start[2], ht1 = start[3];
+   GLint hq = start[4];
+   GLfixed sBias[2], tBias[2];           /* whole repeats, as below */
+   GLfixed sFix[2], tFix[2];
+   GLchan *dest = span->array->rgba[0];
+   const GLint shift = 8 - info->rgbShift;
+   const GLfixed alphaStep = span->alphaStep;
+   GLfixed alpha = span->alpha;
+   /* NOVA: the vertex colour, only used by decal mode with a modulating unit 0 */
+   const GLfixed crStep = span->redStep, cgStep = span->greenStep;
+   const GLfixed cbStep = span->blueStep;
+   GLfixed cr = span->red, cg = span->green, cb = span->blue;
+   const GLint mshift = 8 - info->mod0Shift;
+   GLuint left = span->end;
+   DUALTEX_DIVIDE_VARS
+
+   if (info->zReject && span_hidden(ctx, span))
+      return;
+
+   DUALTEX_DIVIDE
+   sFix[0] = DUALTEX_FIXED(hs0, shift0);  tFix[0] = DUALTEX_FIXED(ht0, shift0);
+   sFix[1] = DUALTEX_FIXED(hs1, shift1);  tFix[1] = DUALTEX_FIXED(ht1, shift1);
+   /* The texture repeats, so drop the whole repeats at the left end */
+   sBias[0] = sFix[0] & info->unit[0].sRepeat;
+   tBias[0] = tFix[0] & info->unit[0].tRepeat;
+   sBias[1] = sFix[1] & info->unit[1].sRepeat;
+   tBias[1] = tFix[1] & info->unit[1].tRepeat;
+   sFix[0] -= sBias[0];  tFix[0] -= tBias[0];
+   sFix[1] -= sBias[1];  tFix[1] -= tBias[1];
+
+   while (left > 0) {
+      const GLuint runShift = dualtex_run_shift(hq, dx[4], error, left);
+      const GLuint n = (left > (1u << runShift)) ? (1u << runShift) : left;
+      const struct gl_texture_image *img[2];
+      GLint level[2];
+      GLfixed sEnd[2], tEnd[2], sStep[2], tStep[2];
+      GLuint i, u;
+
+      level[0] = level[1] = 0;
+      if (info->unit[0].maxLevel > 0)
+         level[0] = dualtex_level(hs0, ht0, dx, dy, dx[4], dy[4], recip, qn,
+                                  shift0, info->unit[0].maxLevel);
+      if (info->unit[1].maxLevel > 0)
+         level[1] = dualtex_level(hs1, ht1, dx + 2, dy + 2, dx[4], dy[4],
+                                  recip, qn, shift1, info->unit[1].maxLevel);
+      for (u = 0; u < 2; u++) {
+         const struct gl_texture_object *obj = info->unit[u].obj;
+         img[u] = obj->Image[obj->BaseLevel + level[u]];
+      }
+
+      /* perspective-correct coordinates at the right end of the run */
+      hs0 += dx[0] * (GLint) n;  ht0 += dx[1] * (GLint) n;
+      hs1 += dx[2] * (GLint) n;  ht1 += dx[3] * (GLint) n;
+      hq += dx[4] * (GLint) n;
+      DUALTEX_DIVIDE
+      sEnd[0] = DUALTEX_FIXED(hs0, shift0) - sBias[0];
+      tEnd[0] = DUALTEX_FIXED(ht0, shift0) - tBias[0];
+      sEnd[1] = DUALTEX_FIXED(hs1, shift1) - sBias[1];
+      tEnd[1] = DUALTEX_FIXED(ht1, shift1) - tBias[1];
+      if (n == (1u << runShift)) {
+         sStep[0] = (sEnd[0] - sFix[0]) >> runShift;
+         tStep[0] = (tEnd[0] - tFix[0]) >> runShift;
+         sStep[1] = (sEnd[1] - sFix[1]) >> runShift;
+         tStep[1] = (tEnd[1] - tFix[1]) >> runShift;
+      }
+      else {
+         sStep[0] = (sEnd[0] - sFix[0]) / (GLint) n;
+         tStep[0] = (tEnd[0] - tFix[0]) / (GLint) n;
+         sStep[1] = (sEnd[1] - sFix[1]) / (GLint) n;
+         tStep[1] = (tEnd[1] - tFix[1]) / (GLint) n;
+      }
+
+      {
+         /* Everything the inner loop needs, in locals.  Coordinates are
+          * moved to the chosen mip level, and bilinear sampling is centred
+          * by the usual half-texel offset.
+          */
+         const GLchan *data0 = (const GLchan *) img[0]->Data;
+         const GLchan *data1 = (const GLchan *) img[1]->Data;
+         const GLint comps0 = info->unit[0].comps;
+         const GLint wmask0 = img[0]->Width - 1,  hmask0 = img[0]->Height - 1;
+         const GLint wmask1 = img[1]->Width - 1,  hmask1 = img[1]->Height - 1;
+         const GLint wlog0 = img[0]->WidthLog2,   wlog1 = img[1]->WidthLog2;
+         const GLint half0 = info->unit[0].linear ? FIXED_HALF : 0;
+         const GLint half1 = info->unit[1].linear ? FIXED_HALF : 0;
+         GLfixed s0 = (sFix[0] >> level[0]) - half0;
+         GLfixed t0 = (tFix[0] >> level[0]) - half0;
+         GLfixed s1 = (sFix[1] >> level[1]) - half1;
+         GLfixed t1 = (tFix[1] >> level[1]) - half1;
+         const GLfixed ds0 = sStep[0] >> level[0], dt0 = tStep[0] >> level[0];
+         const GLfixed ds1 = sStep[1] >> level[1], dt1 = tStep[1] >> level[1];
+         if (info->decal) {
+            const GLint comps1 = 4;
+            if (info->mod0Shift < 0) {
+               DUALTEX_DECAL_BY_FILTER(DUALTEX_BASE_REPLACE)
+            }
+            else {
+               DUALTEX_DECAL_BY_FILTER(DUALTEX_BASE_MODULATE)
+            }
+         }
+         else {
+            const GLint comps1 = 3;
+            /* NOVA: unit 1 bilinear and magnified enough that a scanline stays
+             * in one texel for several pixels, see DUALTEX_LOOP_LMCELL
+             */
+            const GLboolean lmCell = (GLboolean)
+               (FIXED_SHIFT == 11      /* the products are sized for this */
+                && info->unit[1].linear
+                && ds1 >= -DUALTEX_LMCELL_MAXSTEP && ds1 <= DUALTEX_LMCELL_MAXSTEP
+                && dt1 >= -DUALTEX_LMCELL_MAXSTEP && dt1 <= DUALTEX_LMCELL_MAXSTEP);
+
+            if (info->unit[0].linear) {
+               if (lmCell) {
+                  DUALTEX_LOOP_LMCELL(DUALTEX_LINEAR)
+               }
+               else if (info->unit[1].linear) {
+                  DUALTEX_LOOP(DUALTEX_LINEAR, DUALTEX_LINEAR)
+               }
+               else {
+                  DUALTEX_LOOP(DUALTEX_LINEAR, DUALTEX_NEAREST)
+               }
+            }
+            else {
+               if (lmCell && comps0 == 3 && alphaStep == 0 && shift == 7) {
+                  /* NOVA: Quake's world with overbright lightmaps, with the
+                   * state as constants: no multiply by comps0, alpha
+                   * hoisted out, fewer live variables and so fewer spills.
+                   * Same code, same results; see test/emu68model.
+                   */
+                  const GLint comps0 = 3;
+                  const GLfixed alphaStep = 0;
+                  const GLint shift = 7;
+                  DUALTEX_LOOP_LMCELL(DUALTEX_NEAREST)
+               }
+               else if (lmCell) {
+                  DUALTEX_LOOP_LMCELL(DUALTEX_NEAREST)
+               }
+               else if (info->unit[1].linear) {
+                  DUALTEX_LOOP(DUALTEX_NEAREST, DUALTEX_LINEAR)
+               }
+               else {
+                  DUALTEX_LOOP(DUALTEX_NEAREST, DUALTEX_NEAREST)
+               }
+            }
+         }
+      }
+
+      sFix[0] = sEnd[0];  tFix[0] = tEnd[0];
+      sFix[1] = sEnd[1];  tFix[1] = tEnd[1];
+      left -= n;
+   }
+
+   ASSERT(span->arrayMask & SPAN_RGBA);
+   write_textured_span(ctx, span, info->zDirect);  /* NOVA */
+}
+
+
+/*
+ * Render a perspective corrected, two-unit (texture * lightmap) triangle.
+ */
+static void multitextured_triangle( GLcontext *ctx, const SWvertex *v0,
+                                    const SWvertex *v1, const SWvertex *v2 );
+
+static void dualtex_triangle( GLcontext *ctx,
+                              const SWvertex *v0,
+                              const SWvertex *v1,
+                              const SWvertex *v2 )
+{
+   const struct dualtex_info *info = &SWRAST_CONTEXT(ctx)->DualTex;
+
+   if (NOVA_UNLIKELY(!dualtex_q_is_one(v0, v1, v2))) {
+      /* projective texture coordinates */
+      multitextured_triangle(ctx, v0, v1, v2);
+      return;
+   }
+   /* NOVA: most of Quake's screen */
+   if (info->world && dualtex_one_colour(v0, v1, v2)) {
+      dualtex_world_triangle(ctx, v0, v1, v2);
+      return;
+   }
+   {
+#define INTERP_Z 1
+#define INTERP_FOG 1
+#define INTERP_RGB 1
+#define INTERP_ALPHA 1
+#define INTERP_DUALTEX 1
+
+#define SETUP_CODE  DUALTEX_SETUP
+
+#define RENDER_SPAN( span )						\
+   span.interpMask &= ~SPAN_RGBA;					\
+   span.arrayMask |= SPAN_RGBA;						\
+   dualtex_span(ctx, &span, info, k, DUALTEX_ERROR, dtLeft, dtdx, dtdy);
+
+#include "s_tritemp.h"
+   }
+}
+
 #undef DUALTEX_VERTEX
+#undef DUALTEX_DIVIDE_VARS
+#undef DUALTEX_DIVIDE
+#undef DUALTEX_FIXED
+#undef DUALTEX_SETUP
+#undef DUALTEX_ERROR
 #undef DUALTEX_SHIFT
 #undef DUALTEX_RGB24
 #undef DUALTEX_LIGHT_GREY
@@ -2547,39 +2602,6 @@ dualtex_world_triangle( GLcontext *ctx, const SWvertex *v0,
 #undef DUALTEX_BASE_REPLACE
 #undef DUALTEX_BASE_MODULATE
 #undef DUALTEX_LMCELL_CHAN
-
-
-/*
- * Render a perspective corrected, two-unit (texture * lightmap) triangle.
- */
-static void dualtex_triangle( GLcontext *ctx,
-                              const SWvertex *v0,
-                              const SWvertex *v1,
-                              const SWvertex *v2 )
-{
-   const struct dualtex_info *info = &SWRAST_CONTEXT(ctx)->DualTex;
-
-   /* NOVA: most of Quake's screen */
-   if (info->world && dualtex_world_vertices(v0, v1, v2)) {
-      dualtex_world_triangle(ctx, v0, v1, v2);
-      return;
-   }
-   {
-#define INTERP_Z 1
-#define INTERP_FOG 1
-#define DEPTH_TYPE DEFAULT_SOFTWARE_DEPTH_TYPE
-#define INTERP_RGB 1
-#define INTERP_ALPHA 1
-#define INTERP_MULTITEX 1
-
-#define RENDER_SPAN( span )			\
-   span.interpMask &= ~SPAN_RGBA;		\
-   span.arrayMask |= SPAN_RGBA;			\
-   dualtex_span(ctx, &span, info);
-
-#include "s_tritemp.h"
-   }
-}
 
 #endif /* CHAN_BITS == 8 */
 

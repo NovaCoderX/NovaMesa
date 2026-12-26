@@ -45,9 +45,7 @@
  *    INTERP_MULTITEX - if defined, interpolate N units of STRQ texcoords
  *    INTERP_DUALTEX  - NOVA: if defined, interpolate the five values that
  *                      DUALTEX_VERTEX(array, vertex) works out for a vertex,
- *                      integers below 2^28
- *                      (see dualtex_world_triangle()).  Only with INTERP_Z
- *                      and none of the others; no PIXEL_ADDRESS either.
+ *                      integers below 2^28 (see dualtex_triangle())
  *    INTERP_FLOAT_RGBA - if defined, interpolate RGBA with floating point
  *    INTERP_FLOAT_SPEC - if defined, interpolate specular with floating point
  *
@@ -137,6 +135,7 @@
    GLfloat oneOverArea = 0.0F;
 #if defined(INTERP_TEX) || defined(INTERP_MULTITEX) || defined(INTERP_SPEC) || \
     defined(INTERP_INDEX) || defined(INTERP_FLOAT_RGBA) || defined(INTERP_FLOAT_SPEC)
+#define TRI_FLOATS_ALWAYS 1
    const GLboolean floats = GL_TRUE;
 #elif defined(INTERP_FOG)
    const GLboolean floats = (GLboolean) (ctx->Fog.Enabled
@@ -1360,20 +1359,52 @@ float dxOuter = 0.0F;
 
 
                fError += fdError;
-#ifdef INTERP_DUALTEX
+#ifndef TRI_FLOATS_ALWAYS
                {
-                  /* NOVA: outer or inner changes from line to line, which no
-                   * branch prediction gets right, so it is looked up
+                  /* NOVA: whether the step is the outer or the inner one, which
+                   * is one more pixel across, changes from line to line.  No
+                   * branch prediction gets that right, so it is a mask: -1 for
+                   * the inner step.
                    */
-                  const GLint in = (GLuint) fError >> 31;
-                  const GLint *dtStep = dtSteps[in];
-                  fError -= FIXED_ONE & (in - 1);
-                  fz += fdzOuter + (span.zStep & -in);
-                  dtLeft[0] += dtStep[0];
-                  dtLeft[1] += dtStep[1];
-                  dtLeft[2] += dtStep[2];
-                  dtLeft[3] += dtStep[3];
-                  dtLeft[4] += dtStep[4];
+                  const GLint in = fError >> 31;
+                  fError -= FIXED_ONE & ~in;
+#ifdef PIXEL_ADDRESS
+                  pRow = (PIXEL_TYPE *) ((GLubyte *) pRow + dPRowOuter
+                                         + (in & (GLint) sizeof(PIXEL_TYPE)));
+#endif
+#ifdef INTERP_Z
+#  ifdef DEPTH_TYPE
+                  zRow = (DEPTH_TYPE *) ((GLubyte *) zRow + dZRowOuter
+                                         + (in & (GLint) sizeof(DEPTH_TYPE)));
+#  endif
+                  fz += fdzOuter + (in & span.zStep);
+#endif
+#ifdef INTERP_FOG
+                  if (floats)
+                     fogLeft += in ? dfogInner : dfogOuter;
+#endif
+#ifdef INTERP_RGB
+                  fr += fdrOuter + (in & span.redStep);
+                  fg += fdgOuter + (in & span.greenStep);
+                  fb += fdbOuter + (in & span.blueStep);
+#endif
+#ifdef INTERP_ALPHA
+                  fa += fdaOuter + (in & span.alphaStep);
+#endif
+#ifdef INTERP_INT_TEX
+                  fs += fdsOuter + (in & span.intTexStep[0]);
+                  ft += fdtOuter + (in & span.intTexStep[1]);
+#endif
+#ifdef INTERP_DUALTEX
+                  {
+                     const GLint *dtStep = dtSteps[-in];
+                     dtLeft[0] += dtStep[0];
+                     dtLeft[1] += dtStep[1];
+                     dtLeft[2] += dtStep[2];
+                     dtLeft[3] += dtStep[3];
+                     dtLeft[4] += dtStep[4];
+                  }
+#endif
                }
 #else
                if (fError >= 0) {
@@ -1515,6 +1546,7 @@ float dxOuter = 0.0F;
 #undef INTERP_TEX
 #undef INTERP_MULTITEX
 #undef INTERP_DUALTEX
+#undef TRI_FLOATS_ALWAYS
 #undef INTERP_FLOAT_RGBA
 #undef INTERP_FLOAT_SPEC
 
