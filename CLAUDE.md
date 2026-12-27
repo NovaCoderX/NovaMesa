@@ -58,7 +58,8 @@ table: about five trips through Emu68's dispatcher for one operation. See
 - `src/tnl/`, `src/math/`, `src/array_cache/`, `src/swrast_setup/` — vertex
   pipeline: immediate mode, transform, clip, and building rasteriser vertices.
 - `src/nova_fixed.h`, `src/mmath.h` — integer replacements for float
-  arithmetic; `src/amiga/softfloat.c` — the compiler's float routines.
+  arithmetic; `src/amiga/softfloat.c` — the compiler's float routines, which
+  use the FPU inside if there is one.
 - `test/hostbench/` — host/qemu benchmark, see below.
 - `test/emu68model/` — Musashi with a model of Emu68's JIT: runs the m68k
   builds of the benchmarks and of FitzQuake and counts instructions and
@@ -714,6 +715,43 @@ Gotchas:
 
 What is left, demo1 frames 60 to 62: the world's triangles 29% (pixels, evenly
 spread), vertices 18%, model triangles 12%, then a long tail.
+
+## softfloat.c with the FPU inside, and in other programs (done)
+
+`+ - * /` and int to float in `src/amiga/softfloat.c` now have the FPU do the
+work, if exec says there is one (`AttnFlags`, looked at once): test, branch,
+three instructions, return. The integer code from the ninth round is what runs
+without an FPU. **This is not `-mhard-float`**: flags, calls and return values
+are as before, so it links with anything built the usual way, and
+`mathieeesingbas.library` uses the FPU too. `-DNOVA_SOFTFLOAT_INTEGER` leaves it
+out; `-m68000` builds never have it. Only instructions that a 68881 to a 68060
+all have; float to int stays integer, because the 68040 has no `fintrz`.
+
+Modelled, ms a frame, all with identical pictures:
+
+| | libnix's routines | integer | FPU inside |
+|---|---|---|---|
+| AmiQuake_RTG demo1, 320x240, frames 100 to 109 | 50.3 | 33.9 | **24.1** |
+| FitzQuake demo1, frames 300 to 305 | | 19.7 | **17.9** |
+| FitzQuake demo1, frames 60 to 62 | | 38.1 | **35.7** |
+
+The owner may put the file in their SDL libraries, for all their ports. Tried
+with their toolchain: it works in an archive that stands before `-lm`, and
+NovaMesa and SDL can both have it, the first one wins. That holds because each
+copy is one object with the same functions. **Doubles, if ever, go in a file of
+their own**: with doubles in one library's copy and not in the other's the link
+fails with duplicate symbols.
+
+Doubles were prototyped and left out: 0.2 ms of AmiQuake's frame. In integer
+code add and multiply are slower than libnix's (about 250 ns against 145 in the
+model; no 64-bit multiply on a 68060), conversions and compares faster; with
+the FPU inside all are about 60 ns.
+
+Checked: `sftest.c`, on a PC (integer code, 182 million results) and as 68k
+code under qemu (FPU against integer, 67 million), no difference; `bench` built
+with the owner's compiler, under vamos with an FPU and without, the same as on a
+PC in all 48 configurations. gcc's own hard float code is no reference for
+denormals: `fsmul` and the store each round. **Not yet timed on a PiStorm.**
 
 ## Ideas not done yet
 
