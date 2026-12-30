@@ -245,12 +245,22 @@ do {						\
  * which is followed, instead of merging the two into one conditional branch.
  */
 #define NOVA_LOOP_BACK      __asm__ __volatile__ ("");
+/* The same for a loop that begins with a test, which gcc then moves to the end
+ * whatever is there: the BRA itself.  LABEL stands before the loop's first line.
+ */
+#if defined(__mc68000__) || defined(__m68k__)
+#define NOVA_LOOP_TO(LABEL)  \
+   { __asm__ goto ("jra %l0" : : : : LABEL);  __builtin_unreachable(); }
+#else
+#define NOVA_LOOP_TO(LABEL)  goto LABEL;
+#endif
 #else
 #define NOVA_UNLIKELY(x)    (x)
 #define NOVA_LIKELY(x)      (x)
 #define NOVA_ALWAYS_INLINE  INLINE
 #define NOVA_NOINLINE
 #define NOVA_LOOP_BACK
+#define NOVA_LOOP_TO(LABEL)  goto LABEL;
 #endif
 
 /*
@@ -280,6 +290,20 @@ static INLINE int iround(float f)
 {
    int r;
    __asm__ ("fmove%.l %1,%0" : "=dm" (r) : "f" (f));
+   return r;
+}
+
+#define IROUND(x)  iround(x)
+
+#elif defined(__GNUC__) && defined(__SSE__)
+
+/* NOVA: and the test builds on a PC round as the 68k does, halves to the even
+ * neighbour, so that the two can be compared pixel by pixel.
+ */
+static INLINE int iround(float f)
+{
+   int r;
+   __asm__ ("cvtss2si %1,%0" : "=r" (r) : "xm" (f));
    return r;
 }
 

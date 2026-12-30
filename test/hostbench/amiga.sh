@@ -1,17 +1,19 @@
 #!/bin/bash
 # bench built with the owner's compiler and flags, NovaMesa as a library, run
-# under vamos and compared with a PC build: byte order, the software float
-# routines and the toolchain's own maths library all have to be right.
+# under vamos and compared with a PC build and with m68k-linux gcc's under qemu:
+# byte order, the compiler and the calls between the two libraries all have to
+# be right.
 #
-#   ./amiga.sh                     software float, as the owner builds it
-#   CPU=68020 ./amiga.sh           on a CPU without an FPU
-#   FLOAT=-mhard-float ./amiga.sh  builds only: vamos' emulator has no fetox
+#   ./amiga.sh
+#
+# vamos' emulator has no fsin, fetox, flogn and the like, so those come from
+# amigamath.c.  The maths library as such is for test/floatcheck, on an Amiga.
 #
 # Needs /opt/amiga and vamos (setup.sh).
 set -e
 export PATH=/opt/amiga/bin:$PATH
 HERE=$(cd "$(dirname "$0")" && pwd); cd "$HERE"
-O=$HERE/out/amiga${FLOAT:+_hard}; SRC=$HERE/../../src
+O=$HERE/out/amiga; SRC=$HERE/../../src
 mkdir -p "$O/obj" "$O/inc/libraries" "$O/inc/proto"; ln -sfn "$HERE/stub/GL" "$O/inc/GL"
 echo '#include <libraries/Picasso96.h>' > "$O/inc/proto/Picasso96.h"
 cat > "$O/inc/libraries/Picasso96.h" <<'H'
@@ -52,25 +54,30 @@ sub('int main(int argc, char **argv)', 'unsigned long __stack = 400000;\nint mai
 sub('\tif (argc > 4) dumpprefix', "\tgreyarg = (argc > 5) ? argv[5] : NULL;\n\tif (argc > 4 && argv[4][0] != '-') dumpprefix")
 open(sys.argv[1], 'w').write(s)
 P
-F="-O2 -DNDEBUG -m68060 $FLOAT -noixemul -fno-strict-aliasing -fno-optimize-sibling-calls -w -I. -Iamiga -I$O/inc"
+F="-O2 -DNDEBUG -m68060 -mhard-float -noixemul -fno-strict-aliasing -fno-optimize-sibling-calls -w -I. -Iamiga -I$O/inc"
 cd "$SRC"; rm -f "$O"/obj/*.o
 ls *.c swrast/*.c swrast_setup/*.c tnl/*.c math/*.c array_cache/*.c amiga/*.c | grep -vE '(^|/)m_debug' |
 	xargs -P"$(nproc)" -I{} sh -c "m68k-amigaos-gcc $F -c {} -o $O/obj/\$(basename {} .c).o"
 rm -f "$O/libNovaMesa.a"; m68k-amigaos-ar rc "$O/libNovaMesa.a" "$O"/obj/*.o
 m68k-amigaos-gcc $F -std=gnu99 -c "$O/bench_ami.c" -o "$O/bench.o"
-m68k-amigaos-gcc -noixemul ${FLOAT:+-m68060 $FLOAT} -o "$O/bench" "$O/bench.o" "$O/libNovaMesa.a" -lm
+m68k-amigaos-gcc $F -fno-builtin -c "$HERE/amigamath.c" -o "$O/amigamath.o"
+m68k-amigaos-gcc -noixemul -m68060 -mhard-float -o "$O/bench" "$O/bench.o" "$O/amigamath.o" "$O/libNovaMesa.a" -lm
 echo "built $O/bench"
-[ -n "$FLOAT" ] && exit 0
-cd "$HERE"; TAG=softpc CFLAGS="-DNOVA_SOFT_FLOAT=1 -DUSE_IEEE" ./build.sh > /dev/null
+cd "$HERE"
+TAG=amipc MATHS=amigamath.c ./build.sh > /dev/null
+TAG=amiqemu MATHS=amigamath.c CC="m68k-linux-gnu-gcc -m68060 -fno-optimize-sibling-calls" LDFLAGS=-static ./build.sh > /dev/null
 sums() { grep -o '\[[0-9a-f]*\]$'; }
 bad=0
 for grey in 1 2; do
-	GREY=$grey out/bench_softpc 160 120 1 | sums > "$O/pc$grey.txt" &
-	(cd "$O"; timeout 500 vamos -C ${CPU:-68040} -m 8192 -s 400 -V sys:. ./bench 160 120 1 - $grey 2>&1 | sums > amiga$grey.txt) &
+	(GREY=$grey out/bench_amipc 160 120 1 | sums > "$O/pc$grey.txt"
+	 GREY=$grey qemu-m68k-static out/bench_amiqemu 160 120 1 | sums > "$O/qemu$grey.txt") &
+	(cd "$O"; timeout 500 vamos -C 68040 -m 8192 -s 400 -V sys:. ./bench 160 120 1 - $grey 2>&1 | sums > amiga$grey.txt) &
 done; wait
 for grey in 1 2; do
-	n=$(wc -l < "$O/amiga$grey.txt")
-	if [ "$n" -gt 0 ] && cmp -s "$O/pc$grey.txt" "$O/amiga$grey.txt"; then echo "GREY=$grey: $n configurations, the same as on the PC"
-	else echo "GREY=$grey: DIFFERENT ($n of $(wc -l < "$O/pc$grey.txt") configurations ran)"; bad=1; fi
+	n=$(wc -l < "$O/amiga$grey.txt"); all=$(wc -l < "$O/qemu$grey.txt")
+	d=$(diff "$O/qemu$grey.txt" "$O/amiga$grey.txt" | grep -c '^<' || true)
+	p=$(diff "$O/pc$grey.txt" "$O/amiga$grey.txt" | grep -c '^<' || true)
+	echo "GREY=$grey: $n of $all configurations ran, $d differ from qemu's, $p from the PC's"
+	[ "$n" = "$all" ] && [ "$n" -gt 0 ] && [ "$d" = 0 ] && [ "$p" = 0 ] || bad=1
 done
 exit $bad

@@ -948,7 +948,7 @@
             }
 #endif
 
-            for (;;) {
+            next_line: {
                /* initialize the span interpolants to the leftmost value */
                /* ff = fixed-pt fragment */
                const GLint left = FixedToInt(fxLeftEdge);
@@ -1249,9 +1249,10 @@
                }
 #endif
                if (NOVA_UNLIKELY(lines <= 0))
-                  break;
-               NOVA_LOOP_BACK
-            } /*while lines>0*/
+                  goto lines_done;
+               NOVA_LOOP_TO(next_line)
+            }
+            lines_done: ;
 
          } /* for subTriangle */
 

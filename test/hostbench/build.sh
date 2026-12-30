@@ -8,18 +8,20 @@
 #                                                then ../emu68model/work/harness out/bench_m060 ...
 #                                                (ms/frame are then modelled PiStorm times)
 #   CFLAGS=-DDEBUG TAG=debug ./build.sh          also prints the triangle function chosen
+#   MATHS=amigamath.c ...                        its maths functions instead of the C library's
 #
-# Three programs are built:
+# Four programs are built:
 #   bench  fill-rate bound: a corridor of large lightmapped polygons
 #   geom   geometry bound: gears, many small triangles, lines, 2D quads
 #   lines  a test: the driver's direct lines against swrast's, pixel by pixel
+#   depth  a test: do all triangle functions give the same pixels and depths?
 #
 # Run:  out/bench [width height frames [ppm-prefix]]
 #       ONLY=hint,filter,mode out/bench ...      run a single configuration
 #       out/geom [width height frames [ppm-prefix]]
 #       ONLY=n out/geom ...                      run a single workload
-#       fixtest.c                                the integer arithmetic of nova_fixed.h, likewise
-#       sftest.c                                 the software float routines, see its first lines
+#       out/depth [count]
+#       sftest.c                                 softfloat.c, for other programs; see its first lines
 #       out/lines [count]                        (CFLAGS=-fsanitize=address TAG=asan to build it with)
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -37,8 +39,8 @@ for f in $SRC/*.c $SRC/swrast/*.c $SRC/swrast_setup/*.c $SRC/tnl/*.c $SRC/math/*
   while [ "$(jobs -r | wc -l)" -ge "$(nproc)" ]; do sleep 0.05; done
 done
 wait
-for B in bench geom lines; do
+for B in bench geom lines depth; do
   OUT=$HERE/out/$B; [ "$TAG" = host ] || OUT=$HERE/out/${B}_$TAG
-  $CC $FLAGS "$HERE/$B.c" "$OBJ"/*.o -lm $LDFLAGS -o "$OUT"
+  $CC $FLAGS "$HERE/$B.c" ${MATHS:+-fno-builtin "$HERE/$MATHS"} "$OBJ"/*.o -lm $LDFLAGS -o "$OUT"
   echo "built $OUT"
 done

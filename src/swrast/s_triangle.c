@@ -1916,12 +1916,15 @@ static const GLubyte nova_clamp255[1024] = {
  * With SHIFT 7 a channel can carry into the bit above it, which then fills
  * the channel; the three bits do not get in each other's way.  With SHIFT 8
  * none can, and that bit is not a carry but a fraction bit of the next channel.
+ *
+ * BRIGHT says whether to look for a carry.  There is none with light of up to
+ * 128, which is all but the brightest spots.
  */
-#define DUALTEX_LIGHT_GREY(DST, W, LUM, SHIFT)				\
+#define DUALTEX_LIGHT_GREY(DST, W, LUM, SHIFT, BRIGHT)			\
    {									\
       GLuint rb_ = (((W) & 0x00ff00ff) * (LUM)) >> (SHIFT);		\
       GLuint g_ = (((W) & 0x0000ff00) * (LUM)) >> (SHIFT);		\
-      if ((SHIFT) == 7) {						\
+      if ((SHIFT) == 7 && (BRIGHT)) {					\
          const GLuint c_ = (rb_ & 0x01000100) | (g_ & 0x00010000);	\
          DST = (alphaBits | (rb_ & 0x00ff00ff) | (g_ & 0x0000ff00))	\
              | (c_ - (c_ >> 8));					\
@@ -2015,8 +2018,8 @@ dualtex_grey_run( DUALTEX_RUN_PARAMS, const GLint shift, const GLboolean less )
    GLint uv = ((s1 & FIXED_FRAC_MASK) << 16) | (t1 & FIXED_FRAC_MASK);
    DUALTEX_RUN16
 
-   for (;;) {
-      GLint l, dl, ddl;
+   next_texel: {
+      GLint l, dl, ddl, bright;
       {
          /* a new texel: its four corners and the steps, see
           * DUALTEX_LMCELL_CHAN
@@ -2024,6 +2027,7 @@ dualtex_grey_run( DUALTEX_RUN_PARAMS, const GLint shift, const GLboolean less )
          const GLint col0 = col & wmask1, row0 = row & hmask1;
          const GLint u = uv >> 16, v = uv & FIXED_FRAC_MASK;
          DUALTEX_FOUR_TEXELS(row0, col0)
+         bright = (shift == 7) ? (c00 | c01 | c10 | c11) & 0x80 : 0;
          {
             const GLint a = c01 - c00;
             const GLint b = c10 - c00;
@@ -2038,30 +2042,40 @@ dualtex_grey_run( DUALTEX_RUN_PARAMS, const GLint shift, const GLboolean less )
             ddl = 2 * cdd;
          }
       }
-      do {
-         const GLushort zv = (GLushort) NOVA_SWAP(z16);
-         if (NOVA_LIKELY(DUALTEX_ZPASS(zv, *zb))) {
-            const GLuint lum = (GLuint) l >> 16;
-            DUALTEX_TEXEL16(w)
-            *zb = zv;
-            DUALTEX_LIGHT_GREY(*dst, w, lum, shift)
-         }
-         zb++;
-         dst++;
-         if (NOVA_UNLIKELY(--n == 0))
-            return;
-         z16 += dz16;
-         s16 += ds16;  t16 += dt16;
-         l += dl;
-         dl += ddl;
-         uv += duv;
-      } while (NOVA_LIKELY((uv & ~((FIXED_FRAC_MASK << 16) | FIXED_FRAC_MASK)) == 0));
+#define DUALTEX_GREY_TEXEL(BRIGHT)					\
+      do {								\
+         const GLushort zv = (GLushort) NOVA_SWAP(z16);			\
+         if (NOVA_LIKELY(DUALTEX_ZPASS(zv, *zb))) {			\
+            const GLuint lum = (GLuint) l >> 16;			\
+            DUALTEX_TEXEL16(w)						\
+            *zb = zv;							\
+            DUALTEX_LIGHT_GREY(*dst, w, lum, shift, BRIGHT)		\
+         }								\
+         zb++;								\
+         dst++;								\
+         if (NOVA_UNLIKELY(--n == 0))					\
+            return;							\
+         z16 += dz16;							\
+         s16 += ds16;  t16 += dt16;					\
+         l += dl;							\
+         dl += ddl;							\
+         uv += duv;							\
+      } while (NOVA_LIKELY((uv & ~((FIXED_FRAC_MASK << 16)		\
+                                   | FIXED_FRAC_MASK)) == 0));
+      if (NOVA_LIKELY(!bright)) {
+         DUALTEX_GREY_TEXEL(GL_FALSE)
+      }
+      else {
+         DUALTEX_GREY_TEXEL(GL_TRUE)
+      }
+#undef DUALTEX_GREY_TEXEL
       {
          const GLint v = (GLshort) uv, u = (uv - v) >> 16;
          col += FixedToInt(u);
          row += FixedToInt(v);
          uv = ((u & FIXED_FRAC_MASK) << 16) | (v & FIXED_FRAC_MASK);
       }
+      NOVA_LOOP_TO(next_texel)
    }
 }
 
@@ -2090,7 +2104,10 @@ dualtex_grey_run_minified( DUALTEX_RUN_PARAMS, const GLint shift,
             const GLuint lum = (GLuint) DUALTEX_LERP(top, bot, ft) + 1;
             DUALTEX_TEXEL16(w)
             *zb = zv;
-            DUALTEX_LIGHT_GREY(*dst, w, lum, shift)
+            if (NOVA_LIKELY(shift != 7 || lum <= 128))
+               DUALTEX_LIGHT_GREY(*dst, w, lum, shift, GL_FALSE)
+            else
+               DUALTEX_LIGHT_GREY(*dst, w, lum, shift, GL_TRUE)
          }
       }
       zb++;
