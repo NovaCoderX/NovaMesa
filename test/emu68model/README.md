@@ -79,15 +79,19 @@ To find *which* branch dispatches:
     ../emu68model/pchist.py out/fq_m060 /tmp/h.txt 30      # addresses dispatching most, with source line
     ../emu68model/pclines.py out/fq_m060 /tmp/h.txt 40     # cost summed by source line
 
-To find what calls the software float routines, in a build that has them:
+To find what calls the software float routines, in another program that has them:
 
     CALLS=/tmp/c.txt ../emu68model/work/harness ...
     ../emu68model/callers.py out/fq_soft /tmp/c.txt 3      # 3: the frames counted
 
-**Model a software float build** (FitzQuake: `SOFTFLOAT=1 TAG=soft ./build.sh`),
-because that is what the owner's builds are. m68k-linux gcc uses the FPU for
-`-m68060` and the Amiga's gcc does not, and FPU code comes out three to four times
-faster than the owner's PiStorm runs it.
+**Two times are given.** The first charges float operations like any other
+instruction (divides and square roots apart). The second, "with a dear FPU",
+adds what they could cost at most on a Cortex-A72 if each waited for the one
+before: 2 ns for an operation, 5 for a conversion between an integer and a float
+register, 5 for each register an `FMOVEM` moves. A PiStorm is somewhere between
+the two; a change should be quicker in both. Neither has been compared with a
+PiStorm for FPU code. (For software float builds, which NovaMesa no longer
+supports, the model was about twice too slow.)
 
 The build must have `-g` (FitzQuake's has; add `CFLAGS=-g` for `bench`).
 
