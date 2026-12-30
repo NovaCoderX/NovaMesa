@@ -1,0 +1,66 @@
+--- a/src/config.h
++++ b/src/config.h
+@@ -129,7 +129,7 @@
+ #define MAX_ARRAY_LOCK_SIZE 3000
+ 
+ /* Subpixel precision for antialiasing, window coordinate snapping */
+-#define SUB_PIXEL_BITS 4
++#define SUB_PIXEL_BITS 11
+ 
+ /* Size of histogram tables */
+ #define HISTOGRAM_TABLE_SIZE 256
+--- a/src/swrast/s_triangle.c
++++ b/src/swrast/s_triangle.c
+@@ -1792,6 +1792,17 @@
+    }
+ 
+ 
++static const SWvertex *refV[3];
++static void ref_exact(double X, double Y, int u, double *out)
++{
++   const SWvertex *a = refV[0], *b = refV[1], *c = refV[2];
++   const double x0 = a->win[0], y0 = a->win[1], x1 = b->win[0] - x0, y1 = b->win[1] - y0, x2 = c->win[0] - x0, y2 = c->win[1] - y0;
++   const double d = 1.0 / (x1 * y2 - x2 * y1), l1 = ((X - x0) * y2 - x2 * (Y - y0)) * d * b->win[3], l2 = (x1 * (Y - y0) - (X - x0) * y1) * d * c->win[3];
++   const double l0 = (1.0 - ((X - x0) * y2 - x2 * (Y - y0)) * d - (x1 * (Y - y0) - (X - x0) * y1) * d) * a->win[3], q = 1.0 / (l0 + l1 + l2);
++   out[0] = (l0 * a->texcoord[u][0] + l1 * b->texcoord[u][0] + l2 * c->texcoord[u][0]) * q;
++   out[1] = (l0 * a->texcoord[u][1] + l1 * b->texcoord[u][1] + l2 * c->texcoord[u][1]) * q;
++}
++
+ static void
+ dualtex_span( GLcontext *ctx, struct sw_span *span,
+               const struct dualtex_info *info )
+@@ -1905,6 +1916,17 @@
+          }
+       }
+ 
++      { const GLuint run_ = n; GLuint j_;
++      for (j_ = 0; j_ < run_; j_++) {
++         n = 1;
++         for (u = 0; u < 2; u++) {
++            GLfloat w_[2]; double e_[2]; int c_;
++            w_[0] = info->unit[u].width; w_[1] = info->unit[u].height;
++            ref_exact(span->x + (span->end - left) + j_ + 0.5, span->y + 0.5, u, e_);
++            for (c_ = 0; c_ < 2; c_++) { e_[c_] -= floor(e_[c_]); e_[c_] *= w_[c_]; }
++            sFix[u] = (GLfixed) (e_[0] * FIXED_SCALE);  tFix[u] = (GLfixed) (e_[1] * FIXED_SCALE);
++            sStep[u] = tStep[u] = 0;
++         }
+       {
+          /* Everything the inner loop needs, in locals.  Coordinates are
+           * moved to the chosen mip level, and bilinear sampling is centred
+@@ -1980,6 +2002,8 @@
+          }
+       }
+ 
++      }
++      n = run_; }
+       /* Start the next sub-span from the exact end point rather than the
+        * accumulated steps, so rounding error cannot build up along the span.
+        */
+@@ -2023,6 +2047,7 @@
+ 
+ #define SETUP_CODE							\
+    struct dualtex_info info;						\
++   refV[0] = v0; refV[1] = v1; refV[2] = v2;				\
+    if (!dualtex_setup(ctx, &info))					\
+       return;
+ 
