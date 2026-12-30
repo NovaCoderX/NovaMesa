@@ -127,7 +127,8 @@ static void TAG(triangle)(GLcontext *ctx, GLuint e0, GLuint e1, GLuint e2 )
 	 v[1]->win[2] += offset;
 	 v[2]->win[2] += offset;
       }
-      _swrast_Triangle( ctx, v[0], v[1], v[2] );
+      /* NOVA: what _swrast_Triangle() does, without the call in between */
+      SWRAST_CONTEXT(ctx)->Triangle( ctx, v[0], v[1], v[2] );
    }
 
    if (IND & SS_OFFSET_BIT) {

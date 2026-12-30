@@ -36,6 +36,7 @@
 
 #include "ss_triangle.h"
 #include "ss_context.h"
+#include "swrast/s_context.h"   /* NOVA: see ss_tritmp.h */
 
 #define SS_RGBA_BIT         0x1
 #define SS_OFFSET_BIT	    0x2

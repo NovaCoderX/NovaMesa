@@ -38,7 +38,6 @@
 #include "glheader.h"
 #include "macros.h"
 #include "mmath.h"
-#include "nova_fixed.h"   /* NOVA */
 
 #include "m_eval.h"
 #include "m_matrix.h"

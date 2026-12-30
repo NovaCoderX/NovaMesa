@@ -223,100 +223,45 @@ do {						\
 
 
 /*
- * NOVA: conversions done on the float's bits.
- *
- * In a software float build (m68k-amigaos-gcc without -mhard-float, which is
- * how this library is built) each float operation is a function call.  A
- * conversion to fixed point took four of them -- times 2048, a compare, plus
- * or minus a half, and the conversion -- for what is a shift of the mantissa.
- * These are 10 to 20 integer instructions in line.
- *
- * NOVA_SOFT_FLOAT is set in such a build.  Where the FPU is used its own
- * instructions are shorter, and only nova_floor_fixed() is used there.
+ * NOVA: this library needs the FPU.  m68k-amigaos-gcc does not use it for
+ * -m68060 alone, every float operation then being a call, and the set-up code
+ * has been written for float instructions.  Everything that is linked has to be
+ * built the same way, see CLAUDE.md, "Building for the FPU".
  */
-#if (defined(__mc68000__) || defined(__m68k__)) && !defined(__HAVE_68881__) \
-    && !defined(NOVA_SOFT_FLOAT)
-#define NOVA_SOFT_FLOAT 1       /* or -DNOVA_SOFT_FLOAT, to test elsewhere */
+#if (defined(__mc68000__) || defined(__m68k__)) && !defined(__HAVE_68881__)
+#error "NovaMesa needs -mhard-float, for the compiler and the linker (CLAUDE.md)"
 #endif
 
+/* NOVA: for branches Emu68 would guess wrong, see DUALTEX_LERP in
+ * swrast/s_triangle.c
+ */
 #ifdef __GNUC__
-#define NOVA_RARELY(x)  __builtin_expect(!!(x), 0)
+#define NOVA_UNLIKELY(x)    __builtin_expect(!!(x), 0)
+#define NOVA_LIKELY(x)      __builtin_expect(!!(x), 1)
+#define NOVA_ALWAYS_INLINE  INLINE __attribute__((always_inline))
+#define NOVA_NOINLINE       __attribute__((noinline))
+/* The end of a loop that is too long for Emu68 to guess its branch back taken:
+ * after "if (NOVA_UNLIKELY(done)) break;" this makes gcc write a BRA there,
+ * which is followed, instead of merging the two into one conditional branch.
+ */
+#define NOVA_LOOP_BACK      __asm__ __volatile__ ("");
+/* The same for a loop that begins with a test, which gcc then moves to the end
+ * whatever is there: the BRA itself.  LABEL stands before the loop's first line.
+ */
+#if defined(__mc68000__) || defined(__m68k__)
+#define NOVA_LOOP_TO(LABEL)  \
+   { __asm__ goto ("jra %l0" : : : : LABEL);  __builtin_unreachable(); }
 #else
-#define NOVA_RARELY(x)  (x)
+#define NOVA_LOOP_TO(LABEL)  goto LABEL;
 #endif
-
-/* f * 2^scale rounded to the nearest int, halves away from zero */
-static INLINE int nova_round_scaled(float f, int scale)
-{
-   fi_type u;
-   int s, sh;
-   unsigned int m;
-   u.f = f;
-   s = u.i >> 31;
-   sh = 156 - scale - ((u.i >> 23) & 255);   /* one less than to the integer */
-   m = (((unsigned int) u.i & 0x007fffff) | 0x00800000) << 7;
-   if (NOVA_RARELY(sh < 0))
-      return s ? (int) 0x80000000 : 0x7fffffff;
-   sh -= 31;
-   sh = 31 + (sh & (sh >> 31));              /* at most 31, which leaves 0 */
-   m = ((m >> sh) + 1) >> 1;
-   return ((int) m ^ s) - s;
-}
-
-/* floor(f * 2^scale), modulo 2^32 if that is too large for an int */
-static INLINE int nova_floor_fixed(float f, int scale)
-{
-   fi_type u;
-   int s, sh;
-   unsigned int m, r;
-   u.f = f;
-   s = u.i >> 31;
-   sh = 157 - scale - ((u.i >> 23) & 255);
-   m = (((unsigned int) u.i & 0x007fffff) | 0x00800000) << 7;
-   if (NOVA_RARELY(sh < 0)) {
-      sh = -sh;
-      r = (sh > 31) ? 0 : m << sh;
-      return ((int) r ^ s) - s;
-   }
-   if (NOVA_RARELY((u.i & 0x7f800000) == 0))
-      return 0;                              /* (denormals too) */
-   sh -= 31;
-   sh = 31 + (sh & (sh >> 31));
-   r = m >> sh;
-   /* -r, or for a negative f with a fraction -r - 1 */
-   m = (0u - (m - (r << sh))) >> 31;
-   return ((int) (r + (m & (unsigned int) s)) ^ s) - s;
-}
-
-/* round(f * 255), clamped to 0..255, as UNCLAMPED_FLOAT_TO_UBYTE() below */
-static INLINE GLubyte nova_float_to_ubyte(GLfloat f)
-{
-   fi_type u;
-   GLint sh;
-   u.f = f;
-   if (NOVA_RARELY((GLuint) u.i >= 0x3f7f0000))
-      return (u.i < 0) ? (GLubyte) 0 : (GLubyte) 255;
-   sh = 142 - (u.i >> 23);                      /* 16 and up */
-   if (NOVA_RARELY(sh > 31))
-      return 0;
-   {
-      /* 24 bits of f * 255; a half goes to the even neighbour, as it did */
-      const GLuint p = ((((GLuint) u.i & 0x007fffff) | 0x00800000) * 255
-                        + 0x80) >> 8;
-      return (GLubyte) ((p + (1u << (sh - 1)) - 1 + ((p >> sh) & 1)) >> sh);
-   }
-}
-
-/* f * 2^scale, for results that stay normal numbers */
-static INLINE float nova_scale(float f, int scale)
-{
-   fi_type u;
-   u.f = f;
-   if (NOVA_RARELY(((u.i >> 23) & 255) <= 32))
-      return 0.0F;                           /* zero, or as good as */
-   u.i += scale * (1 << 23);
-   return u.f;
-}
+#else
+#define NOVA_UNLIKELY(x)    (x)
+#define NOVA_LIKELY(x)      (x)
+#define NOVA_ALWAYS_INLINE  INLINE
+#define NOVA_NOINLINE
+#define NOVA_LOOP_BACK
+#define NOVA_LOOP_TO(LABEL)  goto LABEL;
+#endif
 
 /*
  * Float -> Int conversions (rounding, floor, ceiling)
@@ -345,6 +290,20 @@ static INLINE int iround(float f)
 {
    int r;
    __asm__ ("fmove%.l %1,%0" : "=dm" (r) : "f" (f));
+   return r;
+}
+
+#define IROUND(x)  iround(x)
+
+#elif defined(__GNUC__) && defined(__SSE__)
+
+/* NOVA: and the test builds on a PC round as the 68k does, halves to the even
+ * neighbour, so that the two can be compared pixel by pixel.
+ */
+static INLINE int iround(float f)
+{
+   int r;
+   __asm__ ("cvtss2si %1,%0" : "=r" (r) : "xm" (f));
    return r;
 }
 
@@ -446,14 +405,6 @@ float asm_sqrt (float x);
 #endif /* assembly/optimized IROUND, IROUND_POS, IFLOOR, ICEIL macros */
 
 
-/* NOVA: without the FPU, see nova_round_scaled() */
-#if defined(NOVA_SOFT_FLOAT) && !defined(IROUND)
-#define IROUND(x)      nova_round_scaled(x, 0)
-#define IFLOOR(x)      nova_floor_fixed(x, 0)
-#define ICEIL(x)       (-nova_floor_fixed(-(x), 0))
-#endif
-
-
 /* default IROUND macro */
 #ifndef IROUND
 #define IROUND(f)  ((int) (((f) >= 0.0F) ? ((f) + 0.5F) : ((f) - 0.5F)))
@@ -524,14 +475,7 @@ static INLINE int iceil(float f)
 #define IEEE_0996 0x3f7f0000	/* 0.996 or something??? used in macro
                                    below only */
 
-#if defined(NOVA_SOFT_FLOAT)
-
-#define UNCLAMPED_FLOAT_TO_UBYTE(ub, f)  ub = nova_float_to_ubyte(f)   /* NOVA */
-#define CLAMPED_FLOAT_TO_UBYTE(ub, f)    ub = nova_float_to_ubyte(f)
-#define COPY_FLOAT( dst, src )  \
-	((fi_type *) &(dst))->i = ((fi_type *) &(src))->i
-
-#elif defined(USE_IEEE) && !defined(DEBUG)
+#if defined(USE_IEEE) && !defined(DEBUG)
 
 /*
  * This function/macro is sensitive to precision.  Test carefully
@@ -727,23 +671,27 @@ do {									\
 #endif
 #define FIXED_INT_MASK  (~FIXED_FRAC_MASK)
 #define FIXED_EPSILON   1
-#ifdef NOVA_SOFT_FLOAT
-#define FloatToFixed(X) nova_round_scaled(X, FIXED_SHIFT)   /* NOVA */
-#else
 #define FloatToFixed(X) (IROUND((X) * FIXED_SCALE))
-#endif
 #define IntToFixed(I)   ((I) << FIXED_SHIFT)
 #define FixedToInt(X)   ((X) >> FIXED_SHIFT)
 #define FixedToUns(X)   (((unsigned int)(X)) >> FIXED_SHIFT)
 #define FixedCeil(X)    (((X) + FIXED_ONE - FIXED_EPSILON) & FIXED_INT_MASK)
 #define FixedFloor(X)   ((X) & FIXED_INT_MASK)
-#ifdef NOVA_SOFT_FLOAT
-#define FixedToFloat(X) nova_scale((GLfloat) (X), -FIXED_SHIFT)   /* NOVA */
-#else
 #define FixedToFloat(X) ((X) * (1.0F / FIXED_SCALE))
-#endif
 #define PosFloatToFixed(X)      FloatToFixed(X)
 #define SignedFloatToFixed(X)   FloatToFixed(X)
+
+/*
+ * NOVA: the pixel a window coordinate is in, for lines and points.  Rounded to
+ * fixed point first, as triangles do: applications that draw in 2D give
+ * whole numbers, which after three matrices are 99.99999 as often as not, and
+ * just cutting that puts the line a pixel off.
+ */
+#define NOVA_PIXEL(W)  FixedToInt(FloatToFixed(W))
+
+/* NOVA: negative if the float is an infinity or a NaN; meant to be ORed */
+#define NOVA_NOT_FINITE(F)  \
+   ((int) ((((const fi_type *) &(F))->i & 0x7fffffffu) + 0x00800000u))
 
 #ifdef USE_IEEE
 /* Returns TRUE for x == Inf or x == NaN. */

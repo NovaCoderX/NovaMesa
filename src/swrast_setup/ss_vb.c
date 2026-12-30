@@ -29,7 +29,6 @@
 
 #include "glheader.h"
 #include "colormac.h"
-#include "nova_fixed.h"   /* NOVA */
 #include "context.h"
 #include "macros.h"
 #include "imports.h"

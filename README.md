@@ -19,7 +19,9 @@ To stay on the fast paths an application should use `GL_REPEAT` wrapping, RGB or
 
 ## Building
 
-Cross-compiled with gcc 13. Recommended flags: `-O2 -m68060 -noixemul -fno-strict-aliasing`.
+Cross-compiled with gcc 13. Recommended flags: `-O2 -m68060 -mhard-float -noixemul -fno-strict-aliasing`, and `-noixemul -m68060 -mhard-float` for the linker.
+
+An FPU is required. Everything linked with NovaMesa, other static libraries included, has to be built with `-mhard-float` as well: software float code returns its results in another register, and the linker does not notice.
 
 ## Host benchmark
 

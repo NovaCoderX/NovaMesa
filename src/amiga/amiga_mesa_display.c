@@ -765,11 +765,10 @@ static void amesa_build_blend_lut(GLint mode, const GLubyte* src) {
 	amesa_blend_lut_src = key;
 }
 
-/* iArea comes from s_tritemp.h, in 1/256 pixels; its sign is the winding. */
+/* tri->area comes from s_tritemp.h, in (1/2048 pixel)^2; its sign is the winding. */
 #define AMESA_FLAT_BLEND_SETUP(MODE) \
-	const GLboolean useLut = (GLboolean) (areaExtra > 0 \
-			|| iArea > AMESA_BLEND_LUT_MIN_AREA * 256 \
-			|| iArea < -AMESA_BLEND_LUT_MIN_AREA * 256); \
+	const GLboolean useLut = (GLboolean) (FABSF(tri->area) \
+			> AMESA_BLEND_LUT_MIN_AREA * FIXED_SCALE * FIXED_SCALE); \
 	if (useLut) \
 		amesa_build_blend_lut(MODE, src);
 

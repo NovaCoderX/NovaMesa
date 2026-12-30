@@ -54,6 +54,14 @@
  * cycles at 1.8 GHz against about one cycle for an ordinary instruction. */
 #define FDIV_NS   12.0
 #define FSQRT_NS  15.0
+/* The other end, for the second time in each report: every float operation
+ * waits for the one before it (4 cycles for an add or multiply, 8 to get from
+ * an integer register to a float one or back, on a Cortex-A72), and each
+ * register an FMOVEM saves is converted to 96 bits and back.  What a PiStorm
+ * does lies between the two; a change should win in both. */
+#define FOTHER_MAX_NS  2.0
+#define FCONV_MAX_NS   5.0
+#define FMOVEM_REG_NS  5.0
 
 #define MODEL_MARK 0x7F00     /* pseudo system call number, see model.h */
 
@@ -72,7 +80,7 @@ static uint32_t brkBase, brkCur, mmapCur = MMAPBASE, tp;
 /* ---- functions, from the ELF symbol table ---- */
 #define MAXFN 8192
 typedef struct { uint32_t a, e; const char *name;
-                 uint64_t insn, disp, mispred, fdiv, fsqrt, fconv, fother, fbcc, mul, div, rd, wr; } Fn;
+                 uint64_t insn, disp, mispred, fdiv, fsqrt, fconv, fother, fbcc, mul, div, rd, wr, fmreg; } Fn;
 static Fn fn[MAXFN]; static int nfn;
 static uint32_t textLo, textHi; static uint16_t *fnOf;   /* per halfword of text: index + 1 */
 static int curFn = -1;
@@ -84,7 +92,7 @@ static uint32_t *pcIns, *pcDisp;   /* PCHIST: per halfword of text */
 static int measuring;
 static uint32_t prevPC = 0xFFFFFFFF;
 static uint32_t unitStart, unitCount, lastRev = 0xFFFFFFFF; static int maxRev, retDepth;
-typedef struct { uint64_t insn, disp, mispred, fdiv, fsqrt, fconv, fother, fbcc, mul, div, rd, wr, jsr, bt, bn; } Tot;
+typedef struct { uint64_t insn, disp, mispred, fdiv, fsqrt, fconv, fother, fbcc, mul, div, rd, wr, jsr, bt, bn, fmreg; } Tot;
 static Tot tot, all;   /* tot: the marked region; all: since start, for the clock */
 static uint64_t allInsnAny, allDispAny;
 
@@ -178,6 +186,10 @@ static void classify(uint32_t pc, Fn *f)
         if (cls == 3) {                                /* FMOVE FPn,<ea> */
             int dfmt = (w >> 10) & 7;
             if (dfmt == 0 || dfmt == 4 || dfmt == 6) { tot.fconv++; if (f) f->fconv++; return; }
+        }
+        if (cls >= 6) {                                /* FMOVEM: registers in a static list */
+            int k = __builtin_popcount(w & 0xFF);
+            tot.fmreg += k; if (f) f->fmreg += k;
         }
         tot.fother++; if (f) f->fother++;
     }
@@ -363,11 +375,16 @@ static int cmp_fn(const void *x, const void *y)
     return a < b ? 1 : a > b ? -1 : 0;
 }
 
+static double dear_ns(uint64_t fother, uint64_t fconv, uint64_t fmreg)
+{
+    return fother * FOTHER_MAX_NS + fconv * FCONV_MAX_NS + fmreg * FMOVEM_REG_NS;
+}
+
 static void report(const char *name)
 {
     double ns = tot.insn * INSN_NS + tot.disp * DISP_NS + tot.fdiv * FDIV_NS + tot.fsqrt * FSQRT_NS;
-    printf("MODEL %-28s %.3f ms | insn %llu disp %llu (mispred %llu, jsr %llu) | fdiv %llu fsqrt %llu fconv %llu fother %llu fbcc %llu | muls %llu divs %llu | rd32 %llu wr32 %llu\n",
-           name, ns / 1e6, (unsigned long long)tot.insn, (unsigned long long)tot.disp, (unsigned long long)tot.mispred,
+    printf("MODEL %-28s %.3f ms (%.3f with a dear FPU) | insn %llu disp %llu (mispred %llu, jsr %llu) | fdiv %llu fsqrt %llu fconv %llu fother %llu fbcc %llu | muls %llu divs %llu | rd32 %llu wr32 %llu\n",
+           name, ns / 1e6, (ns + dear_ns(tot.fother, tot.fconv, tot.fmreg)) / 1e6, (unsigned long long)tot.insn, (unsigned long long)tot.disp, (unsigned long long)tot.mispred,
            (unsigned long long)tot.jsr, (unsigned long long)tot.fdiv, (unsigned long long)tot.fsqrt,
            (unsigned long long)tot.fconv, (unsigned long long)tot.fother, (unsigned long long)tot.fbcc,
            (unsigned long long)tot.mul, (unsigned long long)tot.div,
@@ -391,9 +408,9 @@ static void report(const char *name)
         if (fns < ns * 0.002) break;
         printf("  %5.1f%%  %-34.34s insn %11llu disp %9llu (mis %8llu)", 100.0 * fns / ns, f->name,
                (unsigned long long)f->insn, (unsigned long long)f->disp, (unsigned long long)f->mispred);
-        if (fpcols) printf(" fdiv %7llu fsqrt %6llu fconv %8llu fother %9llu fbcc %8llu",
+        if (fpcols) printf(" fdiv %7llu fsqrt %6llu fconv %8llu fother %9llu fbcc %8llu fmovem regs %7llu",
                (unsigned long long)f->fdiv, (unsigned long long)f->fsqrt, (unsigned long long)f->fconv,
-               (unsigned long long)f->fother, (unsigned long long)f->fbcc);
+               (unsigned long long)f->fother, (unsigned long long)f->fbcc, (unsigned long long)f->fmreg);
         printf("\n");
     }
     fflush(stdout);

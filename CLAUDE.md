@@ -7,189 +7,60 @@ per-pixel cost in the software rasteriser is what limits frame rate.
 The owner cross-compiles with gcc 13 from Eclipse CDT (there is no Makefile in
 the repo) using:
 
-    -O2 -m68060 -noixemul -fno-strict-aliasing -fno-optimize-sibling-calls
-    -fmessage-length=0 -trigraphs -Wno-trigraphs
+    -O2 -m68060 -mhard-float -noixemul -fno-strict-aliasing
+    -fno-optimize-sibling-calls -fmessage-length=0 -trigraphs -Wno-trigraphs
 
-**With these flags every float operation is a function call**: the Amiga gcc,
-unlike other m68k gccs and unlike gcc 3.4, does not turn the FPU on for
-`-m68060`. Rounds eight to ten below were done for such builds. The owner ruled
-`-mhard-float` out at first, then tried it (a debug build of AmiQuake2 AGA on
-FS-UAE: 34 -> 62 fps) and on 30 December 2026 asked for **NovaMesa to be optimised for
-`-mhard-float` next**. Read these two sections first:
+and `-noixemul -m68060 -mhard-float` for the linker.
 
-- "Software float or FPU", next: how to build each kind without silently wrong
-  maths;
-- "Next: NovaMesa for `-mhard-float`", after it: the baseline, where the time
-  is, and what not to break.
+## Building for the FPU
 
-## Software float or FPU: the two kinds of build
-
-| | software float | FPU ("hard float") |
-|---|---|---|
-| compiler flags | `-m68060` (adding `-msoft-float` changes nothing) | `-m68060 -mhard-float` |
-| linker flags | `-noixemul`, **no** `-m68060` | `-noixemul -m68060 -mhard-float` |
-| float results come back in | d0 (d0/d1) | fp0 |
-| in the source | `NOVA_SOFT_FLOAT` defined (`mmath.h`) | `__HAVE_68881__` defined |
-| `src/amiga/softfloat.c` | does the arithmetic, with the FPU if there is one | empty |
-| runs without an FPU | yes, if every library is software float too | no |
+**NovaMesa needs the FPU since its eleventh round** (the owner's decision, 30
+December 2026: hardware float only from now on). The Amiga gcc, unlike other
+m68k gccs and unlike gcc 3.4, does not use it for `-m68060` alone; `mmath.h`
+stops such a build with an `#error`.
 
 **Everything in one program has to be the same kind**, the static libraries and
-the compiler's maths library included. Mixed, it links without a word and
-functions return garbage: with `-mhard-float` on the compiler only, 28 of 29
-maths functions were wrong under vamos. (On a real Amiga some come out right by
-luck, because `mathieeedoub*.library` happens to leave the result in fp0.) In
-Eclipse the two sets of flags are on two pages, "Cross GCC Compiler" and "Cross
-GCC Linker", both under "Miscellaneous".
+the compiler's maths library included. A software float function returns its
+result in d0, an FPU one in fp0. Mixed, it links without a word and functions
+return garbage: with `-mhard-float` on the compiler only, 28 of 29 maths
+functions were wrong under vamos. (On a real Amiga some come out right by luck,
+because `mathieeedoub*.library` happens to leave the result in fp0.) In Eclipse
+the two sets of flags are on two pages, "Cross GCC Compiler" and "Cross GCC
+Linker", both under "Miscellaneous".
 
 - `test/floatcheck/floatcheck.sh` builds a small program each way, says which
   maths library the linker really took and whether it fits, and the two programs
   say `ok` or `WRONG` per function on the Amiga. Do not go by gcc's
   `-print-file-name=libm.a`, it names another library than the linker uses.
 - `test/floatcheck/libcheck.sh [folder]` lists which libraries are software
-  float. The owner's, 27 December 2026: NovaMesa, SDL2 with its Mixer and Image,
-  SDL_mixer 1.2, SDL-RTG and libpng are; **libvorbis, vorbisfile and vorbisenc
-  are FPU builds already**; libogg, libz, libfreetype and SDL_image 1.2 have no
-  float maths. So a port that plays OGG music needs an FPU today, whatever its
-  own flags are, and mixes the two kinds (the owner hears nothing wrong).
+  float. The owner's, 27 December 2026: SDL2 with its Mixer and Image,
+  SDL_mixer 1.2, SDL-RTG and libpng were; libvorbis, vorbisfile and vorbisenc
+  were FPU builds already; libogg, libz, libfreetype and SDL_image 1.2 have no
+  float maths.
 - The owner has two machines. The toolchain of the laptop (GNU nm 2.39) is not
   the one these sessions use (the DOSBox release, nm 2.46), but
   `floatcheck.sh` found both links right on it. The main build PC, where the
   releases are made, has not been checked.
-- Inline assembler that calls out has to list `fp0` and `fp1` as clobbered in an
-  FPU build; gcc keeps values there. AmiQuake's and AmiQuake2's do.
+- Inline assembler that calls out has to list `fp0` and `fp1` as clobbered; gcc
+  keeps values there. AmiQuake's and AmiQuake2's do.
 - The FPU maths library uses `fsin`, `fetox`, `flogn` and the like. The 68060
   traps on those (68060.library emulates them); Emu68 has them.
-
-Modelled, `timedemo demo1` at 320x240, ms a frame:
-
-| | libnix's routines | `softfloat.c` | `-mhard-float` |
-|---|---|---|---|
-| AmiQuake_RTG, frames 100 to 109 | 50.3 | 24.1 | **8.9** |
-| FitzQuake, frames 300 to 305 | | 17.9 | **15.3** |
-| FitzQuake, frames 60 to 62 | | 35.7 | **26.0** |
-
-## Next: NovaMesa for `-mhard-float`
-
-**The idea** (the owner's): use floats again where the ninth and tenth round
-replaced them with integers. The model agrees. FitzQuake, both built for the
-FPU, ms a frame:
-
-| | commit `b6e159f`, floats | now, integers |
-|---|---|---|
-| demo1, frames 60 to 62 | **21.9** | 26.0 |
-| demo1, frames 300 to 305 | **13.4** | 15.3 |
-| demo3, frames 300 to 305 | **23.5** | 27.1 |
-
-**Where the 4 ms of the first line are: `src/nova_fixed.h`, 3.5 ms.** The rest
-of the frame costs nearly the same in both. So this is about the arithmetic of set-up,
-not about the pixel loops:
-
-- `s_tritemp.h`: `nova_edge()`, `nova_plane_setup()`, `nova_gradient()` and
-  `nova_gradient8()`, for all triangle functions;
-- `dualtex_world_span()` and `dualtex_span()`: the perspective divide
-  (`DUALTEX_DIVIDE`, `nova_recip()`), `dualtex_level()` (1.65 ms) and
-  `dualtex_run_shift()`;
-- `triangle_is_near_affine()`, the front end in `persp_textured_triangle()`, and
-  the mip level in `affine_mip_span()`. (Models, water, 2D: 3.0 ms where the
-  float version takes 1.9, the template's set-up included.)
-
-`git show b6e159f:src/swrast/s_triangle.c` (and `s_tritemp.h`) has the float
-version of all of it, `dualtex_world_triangle()` included. The vertex code
-(`m_xform_tmp.h`, `m_clip_tmp.h`, `ss_vbtmp.h`) has both already, chosen by
-`NOVA_SOFT_FLOAT`, and uses floats in an FPU build.
-
-**Choose by `NOVA_SOFT_FLOAT`, do not revert.** In a software float build the
-integer code is several times faster (rounds nine and ten: 146 -> 19.7 ms a
-frame). Whether software float builds go on being released is the owner's to say;
-until then both have to work. If the two versions of a function share nothing,
-two functions read better than `#ifdef`s inside one.
-
-**Keep in both**, they came after `b6e159f` and are not about floats:
-
-- vertices rounded to the nearest 1/16 pixel (`snapHalf`): a third fewer wrong
-  texels. `b6e159f` cuts them;
-- `NOVA_PIXEL()` for lines and points;
-- the step from line to line picked with a mask instead of a branch, and
-  `dualtex_grey_run_minified()` compiled per state;
-- the pixel loops. They were integer before all this and stay integer. A 68k
-  FPU has no SIMD, and each pixel needs integers in the end.
-
-**Depth: careful.** A surface drawn twice (FitzQuake's fullbright pass) needs the
-very same depths from two different triangle functions. With floats that is not
-given on the PiStorm: Emu68 keeps every FPU register as a double and does not
-round `fsadd` to single precision (`M68k_LINEF.c`; only `fsmove` and stores
-round), so the result depends on which values gcc happened to keep in registers,
-and that differs from function to function. qemu and the model round as a 68060
-does and will not show it. Either leave the set-up of Z in integers or have one
-function, not inlined, do it for all.
-
-**Do not trust the model for the size of the gain.** It charges an FPU
-instruction like an integer one, 0.64 ns. On the Pi's Cortex-A72 the results of
-float adds and multiplies take several cycles, divides and moves between integer
-and FPU registers more. So: few divides, few conversions, and prefer float code
-that stays in floats. It has never been compared with a PiStorm for FPU code.
-No NovaMesa build of any kind since the eighth round has been timed on one; ask
-the owner for `timedemo demo1` numbers, they were going to test.
-
-**How to measure and check.** In a fresh container run `test/hostbench/setup.sh`
-first: cross compiler, qemu, vamos, the Emu68 model, the shareware data for
-FitzQuake and the Amiga toolchain (that one needs NovaCoderX/DOSBox attached to
-the session). Then, from FitzQuake's `test/hostbench`:
-
-    export CC="m68k-linux-gnu-gcc -m68060 -fno-optimize-sibling-calls" LDFLAGS=-static
-    TAG=hard ./build.sh                                  # m68k-linux gcc: FPU by default
-    git -C ../../../NovaMesa worktree add /tmp/floats b6e159f
-    NOVAMESA=/tmp/floats TAG=floats ./build.sh           # the version with floats
-    unset CC LDFLAGS; SOFTFLOAT=1 TAG=soft ./build.sh    # must not get slower
-    MODEL=1 BIN=out/fq_hard MODELFROM=60 QUITFRAMES=63 ./run.sh "timedemo demo1"
-
-and from `test/hostbench/exact/` here, which scores pictures against a renderer
-that works out every texel exactly (about 4 minutes for three builds):
-
-    ./exact.sh reference; ./exact.sh shots exact hard; ./exact.sh score hard
-
-Pixels off by more than 8 levels, and odd pixels, FPU builds. **The right column
-is what a new version has to reach**:
-
-| | `b6e159f`, floats | now |
-|---|---|---|
-| demo1 | 1.41%, 149 | **0.87%, 69** |
-| demo2 | 1.03%, 43 | **0.71%, 20** |
-| demo3 | 2.08%, 167 | **1.51%, 132** |
-
-- Compare with that reference, not with the previous build: a row of wrong
-  pixels once looked like a new fault only because the old build got it right by
-  chance.
-- `btest.sh`, `lines` and `geom` as before; build them natively with and without
-  `-DNOVA_SOFT_FLOAT=1 -DUSE_IEEE`.
-- `amiga.sh` builds `bench` with the owner's compiler, runs it under vamos and
-  compares it with a PC build: 96 configurations, and again with `CPU=68020`,
-  which has no FPU. That works for software float only. vamos' emulator has no
-  `ftan`, `fatan`, `fasin`, `facos`, `fetox`, `flogn` or `flog10` and stops at
-  the first one, so `FLOAT=-mhard-float ./amiga.sh` only builds. Run FPU builds
-  with m68k-linux gcc and qemu, and let the owner run `fc_hard` on FS-UAE or the
-  PiStorm.
-- gcc's own FPU code is no reference for denormals (`fsmul` and the store each
-  round), see `sftest.c`.
-
-After this step the model's frame is about 22 ms: the world's pixel loops and
-span set-up in `s_triangle.c` 9.7, then a long tail of vertices, models and
-state changes. "Ideas not done yet" is at the end of this file.
+- `src/amiga/softfloat.c` is not used here any more; in an FPU build it is an
+  empty object. It is kept for the owner's other programs, see "softfloat.c"
+  near the end.
 
 ## Ground rules
 
 - **Performance work must be general.** Fast paths are chosen from OpenGL state
   only, never from knowledge of a particular application. Anything a fast path
   does not fully handle must fall through to the original Mesa code.
-- **Prefer fixed point in inner loops.** Float divides and float<->int
-  conversions are expensive on every target, and under a software-emulated
-  FPU (qemu, FS-UAE without a JIT FPU) all float work is. **In a software
-  float build every float operation is a library call** (below), worth some
-  100-200 integer instructions, so float work per span is expensive too, and
-  count the compares and the int<->float conversions as well as the arithmetic.
-  `src/nova_fixed.h` has what is needed there instead: products, reciprocals,
-  gradients, sums of products, all in line. In an FPU build a float add costs
-  about what an integer one does and set-up is cheaper in floats.
+- **Fixed point in the pixel loops, floats around them.** A pixel needs
+  integers in the end, and the 68k FPU has no SIMD. Set-up is cheaper in floats,
+  but count what it takes: on the Pi's Cortex-A72 a float add or multiply has
+  about 4 cycles of latency, a divide up to 18, getting from an integer register
+  to a float one or back about 8. The model charges all of them, divides apart,
+  like a `move`; its second figure, "with a dear FPU", goes to the other extreme.
+  A change should win in both (eleventh round).
 - **C first, assembler only on evidence.** On Emu68 the 68k code is translated
   to ARM, and the 68k FPU has no SIMD, so hand-written 68k assembly rarely
   beats gcc -O2. Only consider it for one specific loop that a profile shows is
@@ -213,13 +84,15 @@ state changes. "Ideas not done yet" is at the end of this file.
   and `_swrast_choose_triangle`; `s_tritemp.h` is the scan-conversion template
   they are all built from; `s_span.c` is the generic per-span pipeline;
   `s_texture.c` the generic samplers and texture env; `s_blend.c` blending.
+  `_swrast_setup_triangle()` in `s_triangle.c` works out the shape and the depth
+  of every triangle, for all triangle functions (eleventh round).
 - `src/tnl/`, `src/math/`, `src/array_cache/`, `src/swrast_setup/` — vertex
   pipeline: immediate mode, transform, clip, and building rasteriser vertices.
-- `src/nova_fixed.h`, `src/mmath.h` — integer replacements for float
-  arithmetic; `src/amiga/softfloat.c` — the compiler's float routines, which
-  use the FPU inside if there is one.
+- `src/mmath.h` — conversions, and the macros for branches and loops that Emu68
+  would guess wrong (`NOVA_LIKELY`, `NOVA_LOOP_BACK`, `NOVA_LOOP_TO`).
 - `test/hostbench/` — host/qemu benchmark, see below. `setup.sh` installs what
-  the tests need, `amiga.sh` runs the benchmark with the owner's compiler.
+  the tests need, `amiga.sh` runs the benchmark with the owner's compiler,
+  `depth.c` checks that all triangle functions give the same depths.
 - `test/emu68model/` — Musashi with a model of Emu68's JIT: runs the m68k
   builds of the benchmarks and of FitzQuake and counts instructions and
   wrongly guessed branches, per function and per source line. See its
@@ -321,6 +194,9 @@ renders a corridor of lightmapped quads under several state combinations
     CC="m68k-linux-gnu-gcc -m68040" LDFLAGS=-static TAG=m68k ./build.sh
     out/bench 640 480 30                                    # fill-rate bound corridor
     out/geom 640 480 30                                     # geometry-bound workloads
+    out/lines; out/depth                                    # tests, see their first lines
+    ./btest.sh out/bench_a out/bench_b                      # 1152 states, same pixels?
+    ./amiga.sh                                              # the owner's compiler, under vamos
     qemu-m68k-static out/bench_m68k 320 240 2 /tmp/shot     # also dumps PPMs
     python3 cmp.py before.ppm after.ppm                     # % differing pixels
 
@@ -331,6 +207,11 @@ Use it this way:
 - `build.sh` deletes each object before compiling it, so a source file that
   fails to compile fails the link. (It used to link the previous object and
   report success.)
+- In a fresh container run `setup.sh` first: cross compiler, qemu, vamos, the
+  Emu68 model, the shareware data for FitzQuake and the Amiga toolchain (that
+  one needs NovaCoderX/DOSBox attached to the session).
+- PC, m68k-linux and Amiga builds draw the same pixels (`amiga.sh` compares the
+  three): test builds on a PC round halves to even, as the 68k does.
 - Not everything can be byte-identical any more; `cmpdir.py <dir> <dir>` says how
   much two sets of images differ and whether there are gaps between triangles.
 - The m68k build is big-endian and is the check that pixel packing and
@@ -723,205 +604,145 @@ an all-even red channel it passed.
 In the model with FPU code (as all the rounds above were measured), 40 frames
 each: demo1 from 300 23.6 -> 13.8 ms a frame, demo1 from 600 24.9 -> 16.1,
 demo2 from 300 22.6 -> 13.8, demo3 from 300 35.7 -> 23.2. `bench` with its
-coloured lightmap 18.7 -> 14.6. For the owner's software float builds see the
-next section.
+coloured lightmap 18.7 -> 14.6.
 
-## What a float operation costs (the owner's PiStorm, 10 fps)
+## Ninth and tenth round: software float (done, and taken out again)
 
-The owner measured about **10 fps** in FitzQuake at 320x240 where the model
-said 28 to 44. The reason, as far as can be told off the machine:
-`test/emu68model/` had always run FPU code (m68k-linux gcc turns the FPU on for
-`-m68060`), and the owner's builds have none. With `m68k-amigaos-gcc 13.3 -m68060 -noixemul` NovaMesa has at least
-6758 calls to float routines. (These sections say "the owner's builds" for
-software float builds, which all of them were until then.) What they are (libnix `libm.a` and libgcc):
+Up to then the owner's builds had no FPU code, and the owner measured about
+**10 fps** in FitzQuake at 320x240 where the model, run on FPU code, said 28 to
+44: every float operation was a call, those of libnix through
+`mathieeesingbas.library` in five dispatches. The ninth round wrote the
+compiler's float routines anew (`softfloat.c`), the tenth did the set-up of
+triangles and spans and the vertices in integers. Modelled as a software float
+build, demo1 frames 300 to 305 went from 146 ms a frame to 19.7. In an FPU build
+the integers were slower than floats, and the eleventh round replaced them;
+`git show 4fd20bd` is the last version with them (`src/nova_fixed.h`).
 
-| | what runs | dispatches |
-|---|---|---|
-| `+ - * /` (`___addsf3` ...) | stub, `jsr` into `mathieeesingbas.library`'s jump table, `jmp`, the library's function, two returns | 5 |
-| `<` `>=` ... (`___gesf2` ...) | an integer compare, `>` and `>=` through a second call, several branches | 2-8 |
-| int to float (`___floatsisf`) | through double: `___floatsidf`, `___truncdfsf2` | 6 and more |
-| float to int (`___fixsfsi`) | through double too | 6 and more |
+What is still here from those rounds:
 
-Looked at on the way: a debug build (the owner's is `-O2 -DNDEBUG`); the Pi's
-caches (simulated in a copy of the model: 48 KB instruction, 32 KB data, 1 MB
-L2: +15% to +25%, not three times); instruction cache flushes, after which
-Emu68 checks everything it has translated again (neither FitzQuake nor SDL
-asks for one; whether AHI or the graphics card's driver does is not known).
-
-To model a software float build, m68k-linux gcc's `-msoft-float` with copies
-of those routines linked in front of libgcc's, and glibc's maths functions
-wrapped to return in d0/d1; it draws the same pixels as the FPU build.
-Modelled, demo1 frames 300 to 305: 210 ms a frame before the eighth round, 146
-after it (-31%), against 23 and 13 with the FPU. The machine's 100 ms is half
-the model's 210, so the model charges these calls about twice what they cost;
-it is still the only build of it anywhere near the measured time.
-
-## Ninth round: software float (done)
-
-With the owner's flags as they are, two things (see the section above for why):
-
-**`src/amiga/softfloat.c`** has the compiler's float routines (`__mulsf3`,
-`__addsf3`, the compares, the conversions) in integer code: one call, one
-return, no branch in the usual case that Emu68 guesses wrong, and nothing a
-68020 to 68060 does not have in hardware. A program that links NovaMesa before
-`-lm` gets them for all of its code, FitzQuake's own included; that is where
-the library already stands in the link line. With `-mhard-float` the file is
-empty. Bit for bit what the FPU gives: `test/hostbench/sftest.c` compares
-every routine with the PC's floats, 485 million results without a difference.
-Run it after any change there. They would serve the owner's other ports as
-they are; the file needs nothing of Mesa's.
-
-**Conversions on the float's bits** (`mmath.h`: `nova_round_scaled()`,
-`nova_floor_fixed()`, `nova_scale()`). `FloatToFixed` was four float
-operations and is now a shift of the mantissa in line; `IROUND`, `IFLOOR`,
-`ICEIL` and `FixedToFloat` likewise. `dualtex_world_span()` takes its texture
-coordinates to fixed point that way, takes the whole repeats off as integers,
-and `dualtex_run_shift()` has its error bound worked out per triangle.
-
-Modelled as a software float build, demo1 frames 60 to 62: 340 ms a frame
-before the eighth round, 262 after it, 197 with `softfloat.c`, 136 with the
-conversions. demo1 frames 300 to 305: 210, 146 and, with both, 67.
-
-Not quite identical this time: coordinates are rounded down where the cast
-used to round towards zero, 1/2048 of a texel for a negative one. With the
-old rounding put back `btest.sh` finds no difference, so that is all of it.
-In 40 images of FitzQuake's demo2 and demo3 it changes 0.003% of the pixels.
-
-Checked with the owner's compiler too: `bench` built with
-`m68k-amigaos-gcc 13.3 -m68060 -noixemul`, NovaMesa as a library, run under
-vamos (`pip install amitools greenlet machine68k`), old and new: the same
-checksums in all 30 configurations, and the same as on a PC. The toolchain is
-the release `toolchain-gcc13.3-20261220` of NovaCoderX/DOSBox. (`-m68060` must
-stay off the *link* line, as it is in the owner's makefiles: with it that
-toolchain links maths functions that return in fp0 to code that looks in d0,
-and `sqrt(2)` is 0.)
-
-## Tenth round: set-up and vertices in integers (done)
-
-What still made float calls was counted (`CALLS=`, `test/emu68model/`): 1.09
-million a frame, a third in the world's spans, a third in triangle set-up, a
-third in the vertices. Now 48,000, over half of them FitzQuake's own.
-
-- **`s_tritemp.h`**: edges, area and the gradients of depth, colours and
-  integer texture coordinates, for *all* triangle functions. They have to share
-  it: drawing a surface again in another state needs the very same depths.
-  Fog is set up only if it is on. Float texture coordinates (the general paths)
-  have their old set-up, from variables only filled in if `floats`. The step
-  from line to line is picked with a mask, not a branch.
-- **`dualtex_world_span()` and `dualtex_span()`**: five integers below 2^28,
-  scaled for the triangle (`dualtex_scales()`), an integer reciprocal, mip level
-  and run length without floats. Both units need q = 1; projective texture
-  coordinates go to `multitextured_triangle`.
-- **Vertices** (only with `NOVA_SOFT_FLOAT`, which `mmath.h` sets in a software
-  float build): a row of the transform is one sum of products, projection one
-  reciprocal, the clip test compares bits.
+- **Vertices are rounded to the nearest 1/16 pixel** instead of cut to it
+  (`snapHalf`, `_swrast_setup_triangle()`), at no cost: a third fewer wrong
+  texels.
 - **Lines and points** take window coordinates to 1/2048 pixel before cutting
   them to pixels (`NOVA_PIXEL`). Whole coordinates in 2D are 99.99999 after the
   matrices as often as not, and 2% of them used to land a pixel off.
-
-Modelled as software float, all rounds since the eighth:
-
-| ms a frame | before | 8th | 9th | 10th |
-|---|---|---|---|---|
-| demo1, frames 300 to 305 | 210 | 146 | 67 | **19.7** |
-| demo1, frames 60 to 62 | 340 | 262 | 136 | **38.1** |
-
-(The last with two small changes in FitzQuake's `r_alias.c`.)
-
-**Quality.** Not byte-identical to the floats. The arithmetic is closer to
-exact (against doubles, the worst texture position in `bench` was off by
-14.5/2048 texel and is now by 5.7), but that does not show: what misplaces
-texels is the vertices' rounding to 1/16 pixel and the 16-pixel runs, which
-both versions share. So vertices are now rounded to the nearest 1/16 instead of
-cut to it (`snapHalf`, `s_tritemp.h`), at no cost. Against a reference that
-works out every texel in doubles from unrounded vertices, every 11th frame of
-three demos, 3D view:
-
-| off by more than 8 levels | demo1 | demo2 | demo3 | odd pixels, all three |
-|---|---|---|---|---|
-| original library | 1.41% | 1.04% | 2.08% | 359 |
-| this round, vertices cut | 1.42% | 1.04% | 2.09% | 383 |
-| this round, vertices to nearest | **0.87%** | **0.71%** | **1.51%** | **222** |
-
-(An odd pixel is unlike anything within two pixels of it in the reference.)
-Pixels nothing is drawn to, found by comparing runs with `gl_clear` 0 and 1:
-17 before, 15 now.
-
-**Judge a change to the texturing against exact positions, not against the
-previous build.** A row of wrong pixels in demo3 looked like a fault of the new
-code because the old one happened to get that row right; in other places it was
-the other way round. `test/hostbench/exact/exact.sh` builds the reference (a copy
-of the library with `SUB_PIXEL_BITS` 11 and, in the two-unit span function, `s`
-and `t` of each pixel from the plane through the triangle's `win` and
-`texcoord`) and does the scoring.
+- The step from line to line is picked with a mask, not a branch.
+- **Judge a change to the texturing against exact positions, not against the
+  previous build.** A row of wrong pixels in demo3 looked like a fault of the new
+  code because the old one happened to get that row right; in other places it
+  was the other way round. `test/hostbench/exact/exact.sh` builds the reference
+  (a copy of the library with `SUB_PIXEL_BITS` 11 and, in the two-unit span
+  function, `s` and `t` of each pixel from the plane through the triangle's `win`
+  and `texcoord`) and does the scoring: pixels off by more than 8 levels, and odd
+  pixels, unlike anything within two pixels of them in the reference. The
+  reference chooses mip levels in runs of 16, 8, 4 ... pixels as the library
+  does; other runs count as errors for that alone.
 
 Tried and dropped: keeping a triangle's texture coordinates 1/128 texel inside
 of their own range, so that a pixel centre exactly on the edge of a surface
-cannot wrap round to the texture's opposite border. It does that (a test of
-such quads went from 1 wrong pixel in 100 to 1 in 100,000, the original library
-being as bad as this one), but in the demos it changed nothing for the better
-and took 0.3 to 0.6 ms.
+cannot wrap round to the texture's opposite border. In the demos it changed
+nothing for the better and took 0.3 to 0.6 ms.
 
-**Checked**: `fixtest.c` (the arithmetic against doubles); `btest.sh`, now over
-1152 combinations, with the address and overflow sanitizers; `lines`; `bench`
-built with the owner's compiler and run under vamos draws the same as on a PC
-in all 48 configurations, so nothing depends on byte order. **Not yet timed on
-a PiStorm.**
+## Eleventh round: the FPU (done)
+
+Not the floats from before the tenth round put back (`b6e159f`). Those were
+quicker in the model, 22.3 ms a frame against 26.1, but only because it charges
+a float operation like a `move`: they made 2 million more of them a frame, and
+with the dear FPU they were the slower ones. So the arithmetic was done anew,
+for as few float operations as possible.
+
+- **`_swrast_setup_triangle()`**: order of the vertices (a table, no branches),
+  area, culling, edges, the plane equations as four floats (`nova_tri`,
+  `NOVA_DDX`, `NOVA_DDY`), depth. **One function, not inlined, for every triangle
+  function**, the driver's included. A surface drawn again in another state needs
+  the very same depths, and with floats that is not a matter of course: Emu68
+  keeps FPU registers as doubles and rounds to single precision only when they
+  are stored, so a result depends on what gcc kept in registers, which differs
+  from function to function. qemu and the model round as a 68060 does and will
+  not show it. **Do not work out depth or edges anywhere else.** What comes out
+  is integers; stepping them is exact. `test/hostbench/depth.c` is the test.
+- **`s_tritemp.h`** has gradients for all other values from that plane, empty
+  spans are skipped before anything is set up, and `GRADIENT_CODE` runs once per
+  triangle when the gradients are known.
+- **Perspective** (`fast_persp_span()`, `dualtex_world_span()`,
+  `dualtex_span()`): the step over a run of n pixels from s at one end to s' at
+  the other, over n, is `(dS/dx - s * dq/dx) / q'`. So S and T are not needed
+  after the start of a span, nothing is divided by n, and the numerator over the
+  other q is the footprint for the mip level.
+- **Run lengths** from a table by the bits of `q / |dq|` (`persp_run_length()`).
+  They are powers of two because of the quality: any length works, and saves one
+  run in ten, but scored 1.19% against 0.88% on demo1.
+- **`affine_info`** is worked out when the triangle function is chosen, as
+  `dualtex_info` was, not per triangle; `affine_fill()` has its state in locals.
+- **Pixel loops of the world**: depth and coordinates in 16.16 (a `swap` instead
+  of a shift by 11), both lightmap coordinates in one register, and the clamp for
+  overbright light only where a lightmap texel around is above 1.0.
+- **Long loops end in a `bra`** (`NOVA_LOOP_BACK`, `NOVA_LOOP_TO`): Emu68 guesses
+  a conditional branch back over more than 256 bytes as not taken, every time.
+- `ss_tritmp.h` calls the triangle function itself, not through
+  `_swrast_Triangle()`.
+
+Modelled, ms a frame, in brackets with the dear FPU:
+
+| | before (integers) | `b6e159f` (floats) | now |
+|---|---|---|---|
+| demo1, frames 60 to 62 | 26.1 (27.6) | 22.3 (28.8) | **18.1 (22.6)** |
+| demo1, frames 300 to 305 | 15.3 (15.6) | 13.4 (17.1) | **11.0 (13.2)** |
+| demo3, frames 300 to 305 | 28.1 (29.6) | 24.3 (31.4) | **20.6 (25.3)** |
+| all of demo1 | 19.0 (19.9) | | **13.7 (16.6)** |
+
+Quality, pixels off by more than 8 levels and odd pixels:
+
+| | `b6e159f` | before | now |
+|---|---|---|---|
+| demo1 | 1.41%, 149 | 0.87%, 69 | 0.88%, 69 |
+| demo2 | 1.03%, 43 | 0.71%, 20 | 0.72%, 19 |
+| demo3 | 2.08%, 167 | 1.51%, 132 | 1.52%, 121 |
+
+Checked: `depth` (14 states, native and as 68k code), `btest.sh` and `lines` with
+the address and overflow sanitizers, and `amiga.sh`: the owner's compiler with
+`-mhard-float`, under vamos, draws what qemu and a PC do in all 96
+configurations. (vamos' emulator has no `fetox` and the like;
+`amigamath.c` stands in for the maths library there.) **Not timed on a PiStorm.**
 
 Gotchas:
 
-- `NOVA_SOFT_FLOAT` can be defined on a PC (`CFLAGS="-DNOVA_SOFT_FLOAT=1
-  -DUSE_IEEE"`), and should be for tests: the vertex code is not used otherwise.
-- Sums that always round down turn 100 into 99.99999. `nova_align()` rounds,
-  for that reason only.
-- Shift counts depend on the triangle and can be negative for slivers;
-  `nova_shift()` gives 0 when a gradient does not fit.
+- `dq/dx` is 0 on a floor seen level, but q still differs from line to line;
+  that is what the entries from 64 to 128 of the run table are for.
+- `dualtex_world_triangle()` keeps depth in 16.16, which would wrap at the far
+  plane; `dualtex_depth_ok()` sends such triangles elsewhere.
+- `DEPTH_TYPE` in `s_tritemp.h` costs a function call per edge. Define it only
+  if `zRow` is used.
 
-What is left, demo1 frames 60 to 62: the world's triangles 29% (pixels, evenly
-spread), vertices 18%, model triangles 12%, then a long tail.
+What is left in the model, demo1 frames 300 to 305: 7.4 of 11 ms are
+`dualtex_world_triangle()`, two thirds of that the magnified lightmap loop, about
+45 instructions a pixel. The rest is a long tail.
 
-## softfloat.c with the FPU inside, and in other programs (done)
+## softfloat.c, for other programs
 
-`+ - * /` and int to float in `src/amiga/softfloat.c` now have the FPU do the
-work, if exec says there is one (`AttnFlags`, looked at once): test, branch,
-three instructions, return. The integer code from the ninth round is what runs
-without an FPU. **This is not `-mhard-float`**: flags, calls and return values
-are as before, so it links with anything built the usual way, and
-`mathieeesingbas.library` uses the FPU too. `-DNOVA_SOFTFLOAT_INTEGER` leaves it
-out; `-m68000` builds never have it. Only instructions that a 68881 to a 68060
-all have; float to int stays integer, because the 68040 has no `fintrz`.
+The compiler's float routines (`__mulsf3`, `__addsf3`, the compares, the
+conversions) in place, instead of libnix's through `mathieeesingbas.library`, for
+programs that stay software float: one call, one return, `+ - * /` and int to
+float with the FPU inside if exec says there is one. It needs nothing of Mesa's
+and goes in front of `-lm` in the link; with the owner's toolchain it works in an
+archive too, and several libraries can have it. **Doubles, if ever, go in a file
+of their own**: with doubles in one library's copy and not in the other's the
+link fails with duplicate symbols. `-DNOVA_SOFTFLOAT_INTEGER` leaves the FPU out.
 
-Modelled, ms a frame, all with identical pictures:
-
-| | libnix's routines | integer | FPU inside |
-|---|---|---|---|
-| AmiQuake_RTG demo1, 320x240, frames 100 to 109 | 50.3 | 33.9 | **24.1** |
-| FitzQuake demo1, frames 300 to 305 | | 19.7 | **17.9** |
-| FitzQuake demo1, frames 60 to 62 | | 38.1 | **35.7** |
-
-The owner may put the file in their SDL libraries, for all their ports. Tried
-with their toolchain: it works in an archive that stands before `-lm`, and
-NovaMesa and SDL can both have it, the first one wins. That holds because each
-copy is one object with the same functions. **Doubles, if ever, go in a file of
-their own**: with doubles in one library's copy and not in the other's the link
-fails with duplicate symbols.
-
-Doubles were prototyped and left out: 0.2 ms of AmiQuake's frame. In integer
-code add and multiply are slower than libnix's (about 250 ns against 145 in the
-model; no 64-bit multiply on a 68060), conversions and compares faster; with
-the FPU inside all are about 60 ns.
-
-Checked: `sftest.c`, on a PC (integer code, 182 million results) and as 68k
-code under qemu (FPU against integer, 67 million), no difference; `bench` built
-with the owner's compiler, under vamos with an FPU and without, the same as on a
-PC in all 48 configurations. gcc's own hard float code is no reference for
-denormals: `fsmul` and the store each round. **Not yet timed on a PiStorm.**
+Modelled, AmiQuake_RTG demo1, 320x240, frames 100 to 109: 50.3 ms a frame with
+libnix's routines, 24.1 with these, 8.9 built with `-mhard-float`. `sftest.c` is
+its test; run it after any change. gcc's own FPU code is no reference for
+denormals: `fsmul` and the store each round.
 
 ## Ideas not done yet
 
-- **More of the vertex side**: `interp_color_multitex` and `clip_tri_4`
-  (clipped triangles) and `matmul4` make most of NovaMesa's remaining 20,000
-  float calls a frame; 1 to 2 ms in the model.
+- **Convex polygons whole.** `GL_POLYGON` and fans are cut into triangles, each
+  with its own set-up and its own short spans; the world's are 4 spans a triangle
+  and 16 pixels a span. Scan-converting the polygon would save about half the
+  spans and most of the set-up. All states would have to do it alike, for the
+  depths.
+- **Alpha tested 2D** (status bars, text): through the generic span writer, some
+  1.5 ms in a frame that draws FitzQuake's status bar.
 - **Direct blended lines and points in the driver.** Flat blended triangles
   are done (fifth round). Blended lines and points, and smooth shaded blended
   triangles, still go through swrast's generic functions and span pipeline
@@ -930,18 +751,8 @@ denormals: `fsmul` and the store each round. **Not yet timed on a PiStorm.**
 - **Wide lines** (`glLineWidth` > 1) go through the general path.
 - **Widen the dualtex path further**: `GL_MODULATE` on unit 0 with a
   modulating unit 1, `GL_ADD` on unit 1. (`GL_DECAL` on unit 1 is done.)
-- **Hand-written 68k for the lightmap loop** (`DUALTEX_LOOP_LMCELL`), now
-  that there is evidence for it: in the model its gcc output is about 58
-  instructions a pixel with many spills, plus about 200 for each new
-  lightmap texel (one pixel in five), and that is a quarter of a FitzQuake
-  frame. AmiDuke's image enhancer went from 149 to 56 instructions a pixel
-  this way. Check the model against the PiStorm first (sixth round).
-- **Per-span and per-sub-span branches** that the model shows dispatching:
-  the multitexture loops in `s_tritemp.h` run over all `MaxTextureUnits` and
-  test each unit (lines 1186, 1322, 1375: two or three wrong guesses per
-  scanline); the mip level search in `dualtex_span`; `span_hidden`;
-  `write_textured_span`'s call through a pointer.
-
+- **Hand-written 68k for the lightmap loop** (`dualtex_grey_run()`): about 45
+  instructions a pixel from gcc; by hand perhaps 40. Not worth it.
 Other ideas noted but deliberately left alone:
 
 - **Clear and swap** (measured in the sixth round, not worth it). FitzQuake
@@ -955,8 +766,6 @@ Other ideas noted but deliberately left alone:
 - Direct-to-buffer writes for the *textured* paths from inside the texturing
   loops. The fifth round did the cheap half of this (one combined depth and
   write loop after texturing, for the plain state only).
-- Sharing the perspective divide between the two units in `dualtex_span` when
-  their `q` is identical (it nearly always is).
 
 
 - Nothing it draws by default is on the general float paths any more.

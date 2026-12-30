@@ -37,7 +37,6 @@
 #define S_CONTEXT_H
 
 #include "mtypes.h"
-#include "nova_fixed.h"   /* NOVA */
 #include "swrast.h"
 
 /*
@@ -114,8 +113,30 @@ struct dualtex_unit
    GLint linear;             /* bilinear filtering, else nearest */
    GLint maxLevel;           /* highest usable mip level relative to BaseLevel;
                               * zero when not mipmapping */
-   GLfloat width, height;    /* size of the base level, in texels */
-   GLfixed sRepeat, tRepeat; /* masks for the whole repeats in a coordinate */
+   GLfloat sScale, tScale;   /* size of the base level in texels, as GLfixed */
+};
+
+/*
+ * And the one unit of the affine and perspective paths, for the base level or,
+ * in a copy, for a mip level.
+ */
+struct affine_info
+{
+   GLenum filter;
+   GLenum format;
+   GLenum envmode;
+   GLint smask, tmask;
+   GLint twidth_log2;
+   const GLchan *texture;
+   GLfixed er, eg, eb, ea;
+   GLint tbytesline, tsize;
+   GLboolean zReject;                     /* see span_zreject_ok() */
+   GLboolean zDirect;                     /* see span_direct_ok() */
+   GLfloat sScale, tScale;                /* as in struct dualtex_unit */
+   const struct gl_texture_object *obj;
+   GLint maxLevel;                        /* highest mip level usable, above
+                                           * BaseLevel */
+   GLint level;                           /* the level this is for */
 };
 
 struct dualtex_info
@@ -230,6 +251,7 @@ typedef struct
    GLchan *TexelBuffer;
 
    struct dualtex_info DualTex;   /* NOVA: valid while Triangle is dualtex */
+   struct affine_info Affine;     /* NOVA: ... is one of the affine ones */
 
 } SWcontext;
 
